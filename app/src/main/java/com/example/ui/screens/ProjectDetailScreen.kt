@@ -595,20 +595,23 @@ fun ProjectDetailScreen(
                 }
             },
             confirmButton = {
+                var isSaving by remember { mutableStateOf(false) }
                 Button(
+                    enabled = !isSaving,
                     onClick = {
-                        val amt = amountText.toDoubleOrNull()
-                        if (amt == null || amt <= 0.0) {
-                            error = "Amount must be greater than zero."
+                        val amt = amountText.trim().toDoubleOrNull()
+                        if (amt == null || !amt.isFinite() || amt <= 0.0) {
+                            error = "Amount must be a valid finite number greater than zero."
                             return@Button
                         }
+                        isSaving = true
                         viewModel.recordProjectPayment(projectId, amt, dateEpoch, method, notes) {
                             showRecordPayment = false
                             refreshTrigger++
                         }
                     },
                     modifier = Modifier.testTag("confirm_record_payment_button")
-                ) { Text("Save Payment") }
+                ) { Text(if (isSaving) "Saving…" else "Save Payment") }
             },
             dismissButton = {
                 TextButton(onClick = { showRecordPayment = false }) { Text("Cancel") }

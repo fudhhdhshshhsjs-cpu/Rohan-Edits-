@@ -355,9 +355,9 @@ private fun NoteEditorDialog(
 
     LaunchedEffect(existing?.id) {
         val cid = existing?.clientId
-        if (cid != null) selectedClientLabel = viewModel.getClientFullSafe(cid)?.name ?: "Client #$cid"
+        if (cid != null) selectedClientLabel = viewModel.getClientHeaderSafe(cid)?.name ?: "Client #$cid"
         val pid = existing?.projectId
-        if (pid != null) selectedProjectLabel = viewModel.getProjectFullSafe(pid)?.title ?: "Project #$pid"
+        if (pid != null) selectedProjectLabel = viewModel.getProjectHeaderSafe(pid)?.title ?: "Project #$pid"
 
         val draft = viewModel.getNoteDraft(existing?.id)
         if (draft != null && (draft.title.isNotBlank() || draft.content.isNotBlank())) {
@@ -483,12 +483,15 @@ private fun NoteEditorDialog(
             }
         },
         confirmButton = {
+            var isSaving by remember { mutableStateOf(false) }
             Button(
+                enabled = !isSaving,
                 onClick = {
                     if (title.isBlank()) {
                         error = "Note title is required."
                         return@Button
                     }
+                    isSaving = true
                     onSave(
                         NoteEntity(
                             id = existing?.id ?: 0L,
@@ -503,7 +506,7 @@ private fun NoteEditorDialog(
                     )
                 },
                 modifier = Modifier.testTag("note_save_button")
-            ) { Text("Save") }
+            ) { Text(if (isSaving) "Saving…" else "Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

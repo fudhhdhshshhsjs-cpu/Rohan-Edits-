@@ -26,19 +26,29 @@ object Formatters {
     private val indianLocale = Locale("en", "IN")
 
     fun formatCurrency(amount: Double, symbol: String = "₹", includeDecimals: Boolean = false): String {
+        val safeAmount = if (amount.isNaN() || amount.isInfinite()) 0.0 else amount
         val formatter = NumberFormat.getNumberInstance(indianLocale).apply {
-            minimumFractionDigits = if (includeDecimals && amount % 1.0 != 0.0) 2 else 0
-            maximumFractionDigits = if (amount % 1.0 != 0.0) 2 else 0
+            minimumFractionDigits = if (includeDecimals && safeAmount % 1.0 != 0.0) 2 else 0
+            maximumFractionDigits = if (safeAmount % 1.0 != 0.0) 2 else 0
         }
-        val sign = if (amount < 0) "-" else ""
-        val formatted = formatter.format(kotlin.math.abs(amount))
+        val sign = if (safeAmount < 0) "-" else ""
+        val formatted = formatter.format(kotlin.math.abs(safeAmount))
         return "$sign$symbol$formatted"
     }
 
     fun formatDate(
         epochDay: Long,
         option: DateFormatOption = DateFormatOption.DD_MMM_YYYY
-    ): String = formatDate(LocalDate.ofEpochDay(epochDay), option)
+    ): String {
+        val minEpoch = LocalDate.MIN.toEpochDay()
+        val maxEpoch = LocalDate.MAX.toEpochDay()
+        if (epochDay < minEpoch || epochDay > maxEpoch) return "Invalid date"
+        return try {
+            formatDate(LocalDate.ofEpochDay(epochDay), option)
+        } catch (_: Exception) {
+            "Invalid date"
+        }
+    }
 
     fun formatDate(
         date: LocalDate,
@@ -53,18 +63,22 @@ object Formatters {
     }
 
     fun formatMonthYear(year: Int, month: Int): String {
-        val date = LocalDate.of(year, month, 1)
+        val date = LocalDate.of(year, month.coerceIn(1, 12), 1)
         return date.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH))
     }
 
     fun formatShortMonth(year: Int, month: Int): String {
-        val date = LocalDate.of(year, month, 1)
+        val date = LocalDate.of(year, month.coerceIn(1, 12), 1)
         return date.format(DateTimeFormatter.ofPattern("MMM yy", Locale.ENGLISH))
     }
 
     fun formatTimestamp(epochMillis: Long, option: DateFormatOption = DateFormatOption.DD_MMM_YYYY): String {
-        val date = Instant.ofEpochMilli(epochMillis).atZone(ASIA_KOLKATA).toLocalDate()
-        return formatDate(date, option)
+        return try {
+            val date = Instant.ofEpochMilli(epochMillis).atZone(ASIA_KOLKATA).toLocalDate()
+            formatDate(date, option)
+        } catch (_: Exception) {
+            "Invalid date"
+        }
     }
 
     fun calculateExperience(startDate: LocalDate, today: LocalDate): ExperienceBreakdown {
@@ -96,8 +110,20 @@ object Formatters {
         return (doneDays.toDouble() / totalMarked.toDouble()) * 100.0
     }
 
+    fun safeLocalDate(epochDay: Long, fallback: LocalDate = DEFAULT_JOURNEY_START_DATE): LocalDate {
+        val minEpoch = LocalDate.MIN.toEpochDay()
+        val maxEpoch = LocalDate.MAX.toEpochDay()
+        if (epochDay < minEpoch || epochDay > maxEpoch) return fallback
+        return try {
+            LocalDate.ofEpochDay(epochDay)
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
     fun formatPercent(value: Double): String {
-        val rounded = (value * 10.0).roundToInt() / 10.0
+        if (!value.isFinite()) return "0%"
+        val rounded = (value.coerceIn(-1_000_000.0, 1_000_000.0) * 10.0).roundToInt() / 10.0
         return if (rounded % 1.0 == 0.0) {
             "${rounded.toInt()}%"
         } else {

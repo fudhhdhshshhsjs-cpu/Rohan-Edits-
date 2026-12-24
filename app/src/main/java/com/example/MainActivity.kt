@@ -19,7 +19,8 @@ class MainActivity : ComponentActivity() {
                     repository = appContainer.repository,
                     backupExportManager = appContainer.backupExportManager,
                     dateProvider = appContainer.dateProvider,
-                    draftManager = appContainer.draftManager
+                    draftManager = appContainer.draftManager,
+                    autoBackupVault = appContainer.autoBackupVault
                 )
             )
             RohanEditsAppShell(viewModel = mainViewModel)

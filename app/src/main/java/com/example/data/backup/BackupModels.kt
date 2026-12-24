@@ -325,35 +325,55 @@ fun DatabaseSnapshot.toDto(): BackupPayloadDto = BackupPayloadDto(
 )
 
 fun BackupPayloadDto.toSnapshotValidated(): DatabaseSnapshot {
-    require(schemaVersion >= 1) { "Unsupported backup schema version." }
+    require(schemaVersion in 1..2) { "Unsupported backup schema version ($schemaVersion)." }
     require(editorProfile.name.isNotBlank()) { "Invalid backup: editor name missing." }
+    com.example.data.local.SaveValidators.requireValidEpochDay(editorProfile.officialStartDateEpochDay, "Official start date")
     val validClientIds = clients.map { it.id }.toSet()
     val validProjectIds = projects.map { it.id }.toSet()
 
     clients.forEach {
         require(it.name.isNotBlank()) { "Invalid client record found in backup." }
-        require(it.perVideoPrice >= 0.0) { "Invalid negative price for client ${it.name}." }
+        com.example.data.local.SaveValidators.requireFiniteNonNegative(it.perVideoPrice, "Per-video price for client ${it.name}")
+        it.firstProjectDateEpochDay?.let { day ->
+            com.example.data.local.SaveValidators.requireValidEpochDay(day, "First project date for ${it.name}")
+        }
     }
     projects.forEach {
         require(it.title.isNotBlank()) { "Invalid project title in backup." }
-        require(it.projectAmount >= 0.0) { "Invalid negative project amount in backup." }
+        com.example.data.local.SaveValidators.requireFiniteNonNegative(it.projectAmount, "Project amount for ${it.title}")
+        com.example.data.local.SaveValidators.requireFiniteNonNegative(it.amountPaid, "Amount paid for ${it.title}")
+        com.example.data.local.SaveValidators.requireValidEpochDay(it.projectDateEpochDay, "Project date for ${it.title}")
+        it.deadlineEpochDay?.let { day ->
+            com.example.data.local.SaveValidators.requireValidEpochDay(day, "Deadline for ${it.title}")
+        }
+        com.example.data.local.SaveValidators.requireValidRating(it.clientRating)
+    }
+    calendarDays.forEach {
+        com.example.data.local.SaveValidators.requireValidEpochDay(it.dateEpochDay, "Calendar date")
     }
     incomeTransactions.forEach {
-        require(it.amount > 0.0) { "Invalid income amount in backup." }
+        com.example.data.local.SaveValidators.requireFinitePositive(it.amount, "Income amount")
+        com.example.data.local.SaveValidators.requireValidEpochDay(it.dateEpochDay, "Income date")
     }
     expenseTransactions.forEach {
-        require(it.amount > 0.0) { "Invalid expense amount in backup." }
+        com.example.data.local.SaveValidators.requireFinitePositive(it.amount, "Expense amount")
+        com.example.data.local.SaveValidators.requireValidEpochDay(it.dateEpochDay, "Expense date")
     }
     notes.forEach {
         require(it.title.isNotBlank()) { "Invalid note title in backup." }
     }
     projectRevisions.forEach {
         require(it.summary.isNotBlank()) { "Invalid revision summary in backup." }
+        require(it.versionNumber >= 1) { "Invalid revision version number in backup." }
         require(it.projectId in validProjectIds) { "Revision references missing project ${it.projectId}." }
     }
     careerGoals.forEach {
         require(it.title.isNotBlank()) { "Invalid goal title in backup." }
-        require(it.targetValue > 0.0) { "Invalid goal target value in backup." }
+        com.example.data.local.SaveValidators.requireFinitePositive(it.targetValue, "Goal target value")
+        com.example.data.local.SaveValidators.requireFiniteNonNegative(it.currentValue, "Goal current value")
+        it.deadlineEpochDay?.let { day ->
+            com.example.data.local.SaveValidators.requireValidEpochDay(day, "Goal deadline")
+        }
     }
 
     return DatabaseSnapshot(

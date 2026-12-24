@@ -317,10 +317,12 @@ fun PriorityBadge(priority: ProjectPriority) {
 fun ExpandableInfoRow(
     label: String,
     value: String,
-    previewLimit: Int = 280
+    previewLimit: Int = 280,
+    storedCharCount: Int = value.length
 ) {
-    var expanded by remember(value) { mutableStateOf(false) }
-    val isLong = value.length > previewLimit
+    val effectiveTotal = maxOf(storedCharCount, value.length)
+    var expanded by remember(label, value.hashCode(), effectiveTotal) { mutableStateOf(false) }
+    val isLong = effectiveTotal > previewLimit
 
     Column(modifier = Modifier.padding(vertical = 5.dp)) {
         Text(
@@ -330,7 +332,11 @@ fun ExpandableInfoRow(
         )
         Spacer(modifier = Modifier.height(2.dp))
         val displayedText = if (!isLong || expanded) {
-            if (value.length > 4000) value.take(4000) + "\n… (${value.length} characters stored)" else value
+            if (value.length > 4000 || effectiveTotal > 4000) {
+                value.take(4000) + "\n… ($effectiveTotal characters stored)"
+            } else {
+                value
+            }
         } else {
             value.take(previewLimit).trimEnd() + "…"
         }
@@ -341,7 +347,7 @@ fun ExpandableInfoRow(
         )
         if (isLong) {
             Text(
-                text = if (expanded) "Show less" else "Read more (${value.length} chars)",
+                text = if (expanded) "Show less" else "Read more ($effectiveTotal chars)",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier

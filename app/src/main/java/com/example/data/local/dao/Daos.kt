@@ -123,6 +123,28 @@ interface ClientDao {
 
     @Query(
         """
+        SELECT id,
+               COALESCE(name, '') AS name,
+               COALESCE(platform, 'OTHER') AS platform,
+               COALESCE(clientType, 'NEW') AS clientType,
+               COALESCE(mobileNumber, '') AS mobileNumber,
+               firstProjectDateEpochDay,
+               SUBSTR(COALESCE(instructions, ''), 1, 4001) AS instructionsPreview,
+               LENGTH(COALESCE(instructions, '')) AS instructionsLength,
+               COALESCE(preferredEditingStyle, '') AS preferredEditingStyle,
+               COALESCE(perVideoPrice, 0.0) AS perVideoPrice,
+               SUBSTR(COALESCE(additionalNotes, ''), 1, 4001) AS additionalNotesPreview,
+               LENGTH(COALESCE(additionalNotes, '')) AS additionalNotesLength,
+               createdAtMillis,
+               updatedAtMillis
+        FROM clients
+        WHERE id = :clientId
+        """
+    )
+    suspend fun getClientDetailPreviewOnce(clientId: Long): ClientDetailPreviewRow?
+
+    @Query(
+        """
         SELECT c.id, c.name, c.platform, c.clientType, c.perVideoPrice, c.updatedAtMillis,
             (SELECT COUNT(*) FROM projects p WHERE p.clientId = c.id) AS totalProjects,
             (SELECT COUNT(*) FROM projects p WHERE p.clientId = c.id AND p.projectStatus = 'COMPLETED') AS completedVideos,
@@ -134,6 +156,20 @@ interface ClientDao {
         """
     )
     fun observeClientSummary(clientId: Long): Flow<ClientSummaryRow?>
+
+    @Query(
+        """
+        SELECT c.id, c.name, c.platform, c.clientType, c.perVideoPrice, c.updatedAtMillis,
+            (SELECT COUNT(*) FROM projects p WHERE p.clientId = c.id) AS totalProjects,
+            (SELECT COUNT(*) FROM projects p WHERE p.clientId = c.id AND p.projectStatus = 'COMPLETED') AS completedVideos,
+            (SELECT COALESCE(SUM(i.amount), 0.0) FROM income_transactions i WHERE i.clientId = c.id) AS totalEarningsReceived,
+            (SELECT COALESCE(SUM(CASE WHEN p.projectStatus != 'CANCELLED' AND p.projectAmount > p.amountPaid THEN p.projectAmount - p.amountPaid ELSE 0.0 END), 0.0) FROM projects p WHERE p.clientId = c.id) AS pendingPayments,
+            c.updatedAtMillis AS lastActivityMillis
+        FROM clients c
+        WHERE c.id = :clientId
+        """
+    )
+    suspend fun getClientSummaryOnce(clientId: Long): ClientSummaryRow?
 
     @Query(
         """
@@ -265,6 +301,21 @@ interface ProjectDao {
 
     @Query("SELECT * FROM projects WHERE clientId = :clientId ORDER BY projectDateEpochDay DESC, id DESC LIMIT :limit")
     fun observeProjectsForClient(clientId: Long, limit: Int = 50): Flow<List<ProjectEntity>>
+
+    @Query(
+        """
+        SELECT p.id, p.clientId, c.name AS clientName, p.category, p.title, p.projectType,
+               p.priority, p.videoDuration, p.projectDateEpochDay, p.deadlineEpochDay,
+               p.projectAmount, p.amountPaid, p.paymentStatus, p.projectStatus,
+               p.clientRating, p.createdAtMillis, p.updatedAtMillis
+        FROM projects p
+        LEFT JOIN clients c ON c.id = p.clientId
+        WHERE p.clientId = :clientId
+        ORDER BY p.projectDateEpochDay DESC, p.id DESC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getProjectSummariesForClientPage(clientId: Long, limit: Int = 50, offset: Int = 0): List<ProjectSummaryRow>
 
     @Query("SELECT COUNT(*) FROM projects WHERE clientId = :clientId")
     suspend fun countProjectsForClient(clientId: Long): Int
@@ -620,6 +671,21 @@ interface IncomeDao {
     @Query("SELECT * FROM income_transactions WHERE clientId = :clientId ORDER BY dateEpochDay DESC, id DESC LIMIT :limit")
     fun observeIncomeForClient(clientId: Long, limit: Int = 50): Flow<List<IncomeTransactionEntity>>
 
+    @Query(
+        """
+        SELECT id, source, clientId, projectId, clientNameSnapshot, projectTitleSnapshot,
+               amount, dateEpochDay, paymentMethod, SUBSTR(COALESCE(notes, ''), 1, 160) AS notesPreview, createdAtMillis
+        FROM income_transactions
+        WHERE clientId = :clientId
+        ORDER BY dateEpochDay DESC, id DESC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getIncomeSummariesForClientPage(clientId: Long, limit: Int = 50, offset: Int = 0): List<IncomeSummaryRow>
+
+    @Query("SELECT COUNT(*) FROM income_transactions WHERE clientId = :clientId")
+    suspend fun countIncomeForClient(clientId: Long): Int
+
     @Query("SELECT * FROM income_transactions WHERE id = :incomeId")
     suspend fun getIncomeByIdOnce(incomeId: Long): IncomeTransactionEntity?
 
@@ -862,6 +928,9 @@ interface NoteDao {
     @Update
     suspend fun updateNote(note: NoteEntity)
 
+    @Query("UPDATE notes SET isPinned = CASE WHEN isPinned = 1 THEN 0 ELSE 1 END, updatedAtMillis = :updatedAtMillis WHERE id = :noteId")
+    suspend fun togglePin(noteId: Long, updatedAtMillis: Long): Int
+
     @Query("DELETE FROM notes WHERE id = :noteId")
     suspend fun deleteNoteById(noteId: Long)
 
@@ -962,6 +1031,12 @@ interface CareerGoalDao {
 interface FormDraftDao {
     @Query("SELECT * FROM form_drafts WHERE draftKey = :key")
     suspend fun getDraft(key: String): FormDraftEntity?
+
+    @Query("SELECT LENGTH(payloadJson) FROM form_drafts WHERE draftKey = :key")
+    suspend fun getDraftLength(key: String): Int?
+
+    @Query("SELECT SUBSTR(payloadJson, :start1Based, :len) FROM form_drafts WHERE draftKey = :key")
+    suspend fun getDraftChunk(key: String, start1Based: Int, len: Int): String?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveDraft(draft: FormDraftEntity)

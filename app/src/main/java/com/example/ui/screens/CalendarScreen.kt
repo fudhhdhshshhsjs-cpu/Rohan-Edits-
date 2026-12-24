@@ -581,11 +581,16 @@ private fun CalendarStatusDialog(
             }
         },
         confirmButton = {
+            var isSaving by remember { mutableStateOf(false) }
             Button(
-                onClick = { onSave(selectedStatus, note) },
+                enabled = !isSaving,
+                onClick = {
+                    isSaving = true
+                    onSave(selectedStatus, note)
+                },
                 modifier = Modifier.testTag("calendar_save_status")
             ) {
-                Text("Save")
+                Text(if (isSaving) "Saving…" else "Save")
             }
         },
         dismissButton = {

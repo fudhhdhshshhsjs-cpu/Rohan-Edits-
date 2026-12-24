@@ -1,9 +1,12 @@
 package com.example.ui.viewmodel
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.backup.AutoBackupSnapshot
+import com.example.data.backup.AutoBackupVault
 import com.example.data.backup.BackupExportManager
 import com.example.data.backup.BackupFileInspection
 import com.example.data.backup.BackupPayloadDto
@@ -14,10 +17,14 @@ import com.example.data.local.ClientFormDraft
 import com.example.data.local.DraftManager
 import com.example.data.local.NoteFormDraft
 import com.example.data.local.ProjectFormDraft
+import com.example.data.local.SaveCoordinator
+import com.example.data.local.SaveStatus
+import com.example.data.local.runSuspendSafe
 import com.example.data.local.dao.ClientPickerOption
 import com.example.data.local.dao.ClientSummaryRow
 import com.example.data.local.dao.ClientTypeBreakdownAggregate
 import com.example.data.local.dao.HomeMetricsAggregate
+import com.example.data.local.dao.IncomeSummaryRow
 import com.example.data.local.dao.ProjectPickerOption
 import com.example.data.local.dao.ProjectSummaryRow
 import com.example.data.local.entity.AppSettingsEntity
@@ -64,17 +71,22 @@ import com.example.ui.state.ProjectsPagedState
 import com.example.ui.state.StorageManagementState
 import com.example.ui.state.VideoOutputPeriodPoint
 import com.example.ui.state.YearActivityStats
+import com.example.util.CrashLogHelper
 import com.example.util.DateProvider
 import com.example.util.Formatters
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -83,6 +95,8 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.io.OutputStream
@@ -99,7 +113,9 @@ class MainViewModel(
     private val repository: CareerRepository,
     private val backupExportManager: BackupExportManager,
     private val dateProvider: DateProvider,
-    private val draftManager: DraftManager? = null
+    private val draftManager: DraftManager? = null,
+    private val autoBackupVault: AutoBackupVault? = null,
+    private val saveCoordinator: SaveCoordinator = repository.saveCoordinator
 ) : ViewModel() {
 
     companion object {
@@ -109,11 +125,19 @@ class MainViewModel(
             repository: CareerRepository,
             backupExportManager: BackupExportManager,
             dateProvider: DateProvider,
-            draftManager: DraftManager? = null
+            draftManager: DraftManager? = null,
+            autoBackupVault: AutoBackupVault? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return MainViewModel(repository, backupExportManager, dateProvider, draftManager) as T
+                return MainViewModel(
+                    repository = repository,
+                    backupExportManager = backupExportManager,
+                    dateProvider = dateProvider,
+                    draftManager = draftManager,
+                    autoBackupVault = autoBackupVault,
+                    saveCoordinator = repository.saveCoordinator
+                ) as T
             }
         }
     }
@@ -124,8 +148,40 @@ class MainViewModel(
     val events = _events.asSharedFlow()
 
     val storageError: StateFlow<String?> = repository.lastStorageError
+    val saveStatus: StateFlow<SaveStatus> = saveCoordinator.status
+
+    private val _autoBackups = MutableStateFlow<List<AutoBackupSnapshot>>(emptyList())
+    val autoBackups: StateFlow<List<AutoBackupSnapshot>> = _autoBackups.asStateFlow()
+
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
+    private val _backupProgressLabel = MutableStateFlow<String?>(null)
+    val backupProgressLabel: StateFlow<String?> = _backupProgressLabel.asStateFlow()
+
+    private val _dbHealthIssue = MutableStateFlow<String?>(null)
+    val dbHealthIssue: StateFlow<String?> = _dbHealthIssue.asStateFlow()
+
+    private val backupMutex = Mutex()
+    private val pendingActionKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private inline fun runGuardedMutation(
+        key: String,
+        crossinline block: suspend () -> Unit
+    ) {
+        if (!pendingActionKeys.add(key)) return
+        viewModelScope.launch {
+            try {
+                block()
+            } finally {
+                pendingActionKeys.remove(key)
+            }
+        }
+    }
 
     fun clearStorageError() = repository.clearStorageError()
+    fun dismissDbHealthIssue() { _dbHealthIssue.value = null }
+    fun clearSaveStatus() = saveCoordinator.clearStatusIfSavedOrFailed()
 
     // --- Paginated Screen States (only active window loaded into RAM) ---
 
@@ -159,9 +215,25 @@ class MainViewModel(
 
     init {
         viewModelScope.launch {
-            repository.ensureDefaultsExist()
+            runSuspendSafe {
+                repository.ensureDefaultsExist()
+            }.onFailure { err ->
+                CrashLogHelper.recordError(category = "STARTUP_DEFAULTS", message = "Failed initializing defaults", throwable = err)
+            }
             reloadAllPagedLists()
+            launch(Dispatchers.IO) {
+                runStartupHealthAndBackupCheck()
+            }
         }
+    }
+
+    private suspend fun runStartupHealthAndBackupCheck() {
+        val (ok, detail) = repository.db.runIntegrityCheck()
+        if (!ok) {
+            CrashLogHelper.recordError(category = "STARTUP_INTEGRITY", message = "Startup SQLite quick_check failed: $detail")
+            _dbHealthIssue.value = "Database integrity warning detected ($detail). Your data was not deleted — open Backup & Storage to verify or restore a safety copy."
+        }
+        refreshAutoBackupsInternal()
     }
 
     fun refreshDate() {
@@ -186,15 +258,53 @@ class MainViewModel(
         CoreHeader(today, profile, settings, breakdown, topClients)
     }
 
+    private data class SeriesCacheKey(
+        val today: LocalDate,
+        val startDate: LocalDate,
+        val totalProjects: Int,
+        val totalVideosCompleted: Int,
+        val totalEarnings: Double,
+        val totalExpenses: Double
+    )
+
+    private data class CachedAnalyticsSeries(
+        val key: SeriesCacheKey,
+        val monthlyFin: List<FinancialPeriodPoint>,
+        val yearlyFin: List<FinancialPeriodPoint>,
+        val vidAll: List<VideoOutputPeriodPoint>,
+        val vidClient: List<VideoOutputPeriodPoint>,
+        val vidPersonal: List<VideoOutputPeriodPoint>,
+        val vidPortfolio: List<VideoOutputPeriodPoint>,
+        val vidPractice: List<VideoOutputPeriodPoint>
+    )
+
+    @Volatile
+    private var cachedAnalyticsSeries: CachedAnalyticsSeries? = null
+
     private val homeMetricsFlow = combine(
         todayFlow,
         repository.editorProfile
     ) { today, profile ->
-        today to LocalDate.ofEpochDay(profile.officialStartDateEpochDay)
+        today to Formatters.safeLocalDate(profile.officialStartDateEpochDay)
     }
         .distinctUntilChanged()
         .flatMapLatest { (today, startDate) ->
             repository.observeHomeMetrics(today, startDate)
+        }
+
+    // Bounded calendar window prevents loading decades of rows into RAM on every tick
+    private val boundedCalendarFlow = combine(
+        todayFlow,
+        repository.editorProfile
+    ) { today, profile ->
+        val startDate = Formatters.safeLocalDate(profile.officialStartDateEpochDay)
+        val rangeStart = minOf(startDate, today.minusYears(1)).minusDays(31).toEpochDay()
+        val rangeEnd = today.plusYears(2).toEpochDay()
+        rangeStart to rangeEnd
+    }
+        .distinctUntilChanged()
+        .flatMapLatest { (startEpoch, endEpoch) ->
+            repository.observeCalendarDaysInRange(startEpoch, endEpoch)
         }
 
     val uiState: StateFlow<MainUiState> = combine(
@@ -202,10 +312,15 @@ class MainViewModel(
         homeMetricsFlow,
         repository.observeRecentActiveProjects(5),
         repository.observeRecentProjects(50),
-        repository.calendarDays
+        boundedCalendarFlow
     ) { core, metrics, activeRows, recentRows, calendarDays ->
         buildMainUiState(core, metrics, activeRows, recentRows, calendarDays)
     }
+        .catch { err ->
+            if (err is CancellationException) throw err
+            CrashLogHelper.recordError(category = "UI_STATE_FLOW", message = "uiState stream error", throwable = err)
+            emit(MainUiState(today = dateProvider.today(), isLoading = false))
+        }
         .flowOn(Dispatchers.IO)
         .stateIn(
             scope = viewModelScope,
@@ -222,7 +337,7 @@ class MainViewModel(
     ): MainUiState {
         val today = core.today
         val todayEpoch = today.toEpochDay()
-        val startDate = LocalDate.ofEpochDay(core.profile.officialStartDateEpochDay)
+        val startDate = Formatters.safeLocalDate(core.profile.officialStartDateEpochDay)
         val experience = Formatters.calculateExperience(startDate, today)
 
         val overallConsistency = Formatters.calculateConsistencyPercent(
@@ -280,14 +395,25 @@ class MainViewModel(
             officialStartDate = startDate
         )
 
-        // Compute SQL-backed Analytics Series (fast O(log N) range queries, zero full-table loads)
-        val monthlyFin = repository.getMonthlyFinancialSeries(today)
-        val yearlyFin = repository.getYearlyFinancialSeries(today, startDate)
-        val vidAll = repository.getMonthlyVideoOutputSeries(today, null)
-        val vidClient = repository.getMonthlyVideoOutputSeries(today, VideoCategory.CLIENT_VIDEO)
-        val vidPersonal = repository.getMonthlyVideoOutputSeries(today, VideoCategory.PERSONAL_VIDEO)
-        val vidPortfolio = repository.getMonthlyVideoOutputSeries(today, VideoCategory.PORTFOLIO_VIDEO)
-        val vidPractice = repository.getMonthlyVideoOutputSeries(today, VideoCategory.PRACTICE_VIDEO)
+        // Memoize SQL analytics series so unrelated profile/settings/calendar ticks don't re-run 7 queries
+        val seriesKey = SeriesCacheKey(
+            today = today,
+            startDate = startDate,
+            totalProjects = metrics.totalProjects,
+            totalVideosCompleted = metrics.totalVideosCompleted,
+            totalEarnings = metrics.totalEarnings,
+            totalExpenses = metrics.totalExpenses
+        )
+        val series = cachedAnalyticsSeries?.takeIf { it.key == seriesKey } ?: CachedAnalyticsSeries(
+            key = seriesKey,
+            monthlyFin = repository.getMonthlyFinancialSeries(today),
+            yearlyFin = repository.getYearlyFinancialSeries(today, startDate),
+            vidAll = repository.getMonthlyVideoOutputSeries(today, null),
+            vidClient = repository.getMonthlyVideoOutputSeries(today, VideoCategory.CLIENT_VIDEO),
+            vidPersonal = repository.getMonthlyVideoOutputSeries(today, VideoCategory.PERSONAL_VIDEO),
+            vidPortfolio = repository.getMonthlyVideoOutputSeries(today, VideoCategory.PORTFOLIO_VIDEO),
+            vidPractice = repository.getMonthlyVideoOutputSeries(today, VideoCategory.PRACTICE_VIDEO)
+        ).also { cachedAnalyticsSeries = it }
 
         return MainUiState(
             today = today,
@@ -306,13 +432,13 @@ class MainViewModel(
                 regularCount = core.clientBreakdown.regularCount,
                 topClients = topClients
             ),
-            monthlyFinancialSeries = monthlyFin,
-            yearlyFinancialSeries = yearlyFin,
-            monthlyVideoSeriesAll = vidAll,
-            monthlyVideoSeriesClient = vidClient,
-            monthlyVideoSeriesPersonal = vidPersonal,
-            monthlyVideoSeriesPortfolio = vidPortfolio,
-            monthlyVideoSeriesPractice = vidPractice,
+            monthlyFinancialSeries = series.monthlyFin,
+            yearlyFinancialSeries = series.yearlyFin,
+            monthlyVideoSeriesAll = series.vidAll,
+            monthlyVideoSeriesClient = series.vidClient,
+            monthlyVideoSeriesPersonal = series.vidPersonal,
+            monthlyVideoSeriesPortfolio = series.vidPortfolio,
+            monthlyVideoSeriesPractice = series.vidPractice,
             isLoading = false
         )
     }
@@ -367,6 +493,20 @@ class MainViewModel(
         )
     }
 
+    private fun IncomeSummaryRow.toIncomeTransactionEntity(): IncomeTransactionEntity = IncomeTransactionEntity(
+        id = id,
+        source = source,
+        clientId = clientId,
+        projectId = projectId,
+        clientNameSnapshot = clientNameSnapshot,
+        projectTitleSnapshot = projectTitleSnapshot,
+        amount = amount,
+        dateEpochDay = dateEpochDay,
+        paymentMethod = paymentMethod,
+        notes = notesPreview,
+        createdAtMillis = createdAtMillis
+    )
+
     // --- Paginated Controllers ---
 
     fun reloadAllPagedLists() {
@@ -403,7 +543,7 @@ class MainViewModel(
             val current = _clientsListState.value
             val offset = if (reset) 0 else current.items.size
             _clientsListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 repository.getClientsPage(
                     query = current.query,
                     clientType = current.clientType,
@@ -473,7 +613,7 @@ class MainViewModel(
             val offset = if (reset) 0 else current.items.size
             val todayEpoch = todayFlow.value.toEpochDay()
             _projectsListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 repository.getProjectsPage(
                     query = current.query,
                     clientId = current.clientId,
@@ -559,7 +699,7 @@ class MainViewModel(
             val today = todayFlow.value
             val (startEpoch, endEpoch) = computeBudgetDateRange(s.dateFilter, today, s.customStartEpoch, s.customEndEpoch)
             _budgetListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 repository.getIncomePage(s.query, startEpoch, endEpoch, PAGE_SIZE, s.incomeItems.size)
             }.onSuccess { page ->
                 _budgetListState.update { state ->
@@ -583,7 +723,7 @@ class MainViewModel(
             val today = todayFlow.value
             val (startEpoch, endEpoch) = computeBudgetDateRange(s.dateFilter, today, s.customStartEpoch, s.customEndEpoch)
             _budgetListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 repository.getExpensesPage(s.query, startEpoch, endEpoch, PAGE_SIZE, s.expenseItems.size)
             }.onSuccess { page ->
                 _budgetListState.update { state ->
@@ -612,7 +752,7 @@ class MainViewModel(
             val yearEnd = LocalDate.of(today.year, 12, 31).toEpochDay()
 
             _budgetListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 val incPage = repository.getIncomePage(current.query, startEpoch, endEpoch, PAGE_SIZE, 0)
                 val expPage = repository.getExpensesPage(current.query, startEpoch, endEpoch, PAGE_SIZE, 0)
                 val (periodInc, periodExp) = repository.getFinancialPeriodTotals(startEpoch, endEpoch)
@@ -662,7 +802,7 @@ class MainViewModel(
             val current = _notesListState.value
             val offset = if (reset) 0 else current.items.size
             _notesListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 repository.getNotesPage(current.query, current.category, null, null, PAGE_SIZE, offset)
             }.onSuccess { page ->
                 _notesListState.update { state ->
@@ -700,7 +840,7 @@ class MainViewModel(
             val current = _goalsListState.value
             val offset = if (reset) 0 else current.items.size
             _goalsListState.update { it.copy(isLoading = true) }
-            runCatching {
+            runSuspendSafe {
                 repository.getGoalsPage(current.query, current.status, PAGE_SIZE, offset)
             }.onSuccess { page ->
                 _goalsListState.update { state ->
@@ -729,7 +869,7 @@ class MainViewModel(
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             val todayEpoch = todayFlow.value.toEpochDay()
-            runCatching {
+            runSuspendSafe {
                 val clients = repository.getClientsPage(trimmed, null, ClientSortOption.RECENT_ACTIVITY, 25, 0)
                 val projects = repository.getProjectsPage(
                     query = trimmed,
@@ -769,6 +909,15 @@ class MainViewModel(
 
     // --- Safe Full-Record Readers, Detail Loaders & Entity Pickers ---
 
+    suspend fun getEditorProfileFullSafe(): EditorProfileEntity =
+        repository.getEditorProfileFullSafe()
+
+    suspend fun getClientHeaderSafe(clientId: Long): ClientEntity? =
+        repository.getClientHeaderSafe(clientId)
+
+    suspend fun getProjectHeaderSafe(projectId: Long): ProjectEntity? =
+        repository.getProjectHeaderSafe(projectId)
+
     suspend fun getClientFullSafe(clientId: Long): ClientEntity? =
         repository.getClientFullSafe(clientId)
 
@@ -779,57 +928,152 @@ class MainViewModel(
         repository.getNoteFullSafe(noteId)
 
     suspend fun loadClientDetail(clientId: Long): ClientDetailState = withContext(Dispatchers.IO) {
-        val todayEpoch = todayFlow.value.toEpochDay()
-        val client = repository.getClientFullSafe(clientId)
-        if (client == null) {
+        if (clientId <= 0L) {
             return@withContext ClientDetailState(isLoading = false, client = null)
         }
-        val summary = repository.observeClientSummary(clientId).first()
-        val projects = repository.observeProjectsForClient(clientId, 50).first().map { proj ->
-            val st = ProjectStatus.fromName(proj.projectStatus)
-            val rem = if (st == ProjectStatus.CANCELLED) 0.0 else (proj.projectAmount - proj.amountPaid).coerceAtLeast(0.0)
-            ProjectWithClient(
-                project = proj,
-                clientName = client.name,
-                remainingAmount = rem,
-                isOverdue = CareerRepository.isProjectOverdue(proj, todayEpoch)
+        try {
+            val todayEpoch = todayFlow.value.toEpochDay()
+            val preview = repository.getClientDetailPreviewSafe(clientId)
+                ?: return@withContext ClientDetailState(isLoading = false, client = null)
+
+            val clientEntity = ClientEntity(
+                id = preview.id,
+                name = preview.name,
+                platform = preview.platform,
+                clientType = preview.clientType,
+                mobileNumber = preview.mobileNumber,
+                firstProjectDateEpochDay = preview.firstProjectDateEpochDay,
+                instructions = preview.instructionsPreview,
+                preferredEditingStyle = preview.preferredEditingStyle,
+                perVideoPrice = preview.perVideoPrice,
+                additionalNotes = preview.additionalNotesPreview,
+                createdAtMillis = preview.createdAtMillis,
+                updatedAtMillis = preview.updatedAtMillis
+            )
+
+            val summary = repository.getClientSummaryOnce(clientId)
+            val projectsPage = repository.getClientProjectsPage(clientId, limit = PAGE_SIZE, offset = 0)
+            val paymentsPage = repository.getClientIncomePage(clientId, limit = PAGE_SIZE, offset = 0)
+
+            val projects = projectsPage.items.map { it.toProjectWithClient(todayEpoch) }
+            val payments = paymentsPage.items.map { it.toIncomeTransactionEntity() }
+
+            ClientDetailState(
+                isLoading = false,
+                errorMessage = null,
+                client = clientEntity,
+                instructionsCharCount = preview.instructionsLength,
+                notesCharCount = preview.additionalNotesLength,
+                totalProjects = summary?.totalProjects ?: projectsPage.totalCount,
+                completedVideos = summary?.completedVideos ?: 0,
+                totalEarningsReceived = summary?.totalEarningsReceived ?: 0.0,
+                pendingPayments = summary?.pendingPayments ?: 0.0,
+                projects = projects,
+                hasMoreProjects = projectsPage.hasMore,
+                isLoadingMoreProjects = false,
+                payments = payments,
+                totalPaymentsCount = paymentsPage.totalCount,
+                hasMorePayments = paymentsPage.hasMore,
+                isLoadingMorePayments = false
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) currentCoroutineContext().ensureActive()
+            Log.e("MainViewModel", "loadClientDetail($clientId) failed", t)
+            ClientDetailState(
+                isLoading = false,
+                errorMessage = t.localizedMessage ?: "Failed to load client details."
             )
         }
-        val payments = repository.observeIncomeForClient(clientId, 50).first()
-        ClientDetailState(
-            isLoading = false,
-            client = client,
-            totalProjects = summary?.totalProjects ?: projects.size,
-            completedVideos = summary?.completedVideos ?: 0,
-            totalEarningsReceived = summary?.totalEarningsReceived ?: 0.0,
-            pendingPayments = summary?.pendingPayments ?: 0.0,
-            projects = projects,
-            payments = payments
-        )
+    }
+
+    suspend fun loadMoreClientProjects(currentState: ClientDetailState): ClientDetailState {
+        val clientId = currentState.client?.id ?: return currentState
+        if (!currentState.hasMoreProjects || currentState.isLoadingMoreProjects) return currentState
+        return withContext(Dispatchers.IO) {
+            try {
+                val todayEpoch = todayFlow.value.toEpochDay()
+                val page = repository.getClientProjectsPage(
+                    clientId = clientId,
+                    limit = PAGE_SIZE,
+                    offset = currentState.projects.size
+                )
+                val appended = (currentState.projects + page.items.map { it.toProjectWithClient(todayEpoch) })
+                    .distinctBy { it.project.id }
+                currentState.copy(
+                    projects = appended,
+                    totalProjects = maxOf(currentState.totalProjects, page.totalCount),
+                    hasMoreProjects = page.hasMore,
+                    isLoadingMoreProjects = false
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException) currentCoroutineContext().ensureActive()
+                Log.e("MainViewModel", "loadMoreClientProjects($clientId) failed", t)
+                _events.tryEmit(UiEvent.ShowSnackbar(t.localizedMessage ?: "Failed to load more projects", isError = true))
+                currentState.copy(isLoadingMoreProjects = false)
+            }
+        }
+    }
+
+    suspend fun loadMoreClientPayments(currentState: ClientDetailState): ClientDetailState {
+        val clientId = currentState.client?.id ?: return currentState
+        if (!currentState.hasMorePayments || currentState.isLoadingMorePayments) return currentState
+        return withContext(Dispatchers.IO) {
+            try {
+                val page = repository.getClientIncomePage(
+                    clientId = clientId,
+                    limit = PAGE_SIZE,
+                    offset = currentState.payments.size
+                )
+                val appended = (currentState.payments + page.items.map { it.toIncomeTransactionEntity() })
+                    .distinctBy { it.id }
+                currentState.copy(
+                    payments = appended,
+                    totalPaymentsCount = page.totalCount,
+                    hasMorePayments = page.hasMore,
+                    isLoadingMorePayments = false
+                )
+            } catch (t: Throwable) {
+                if (t is CancellationException) currentCoroutineContext().ensureActive()
+                Log.e("MainViewModel", "loadMoreClientPayments($clientId) failed", t)
+                _events.tryEmit(UiEvent.ShowSnackbar(t.localizedMessage ?: "Failed to load more payments", isError = true))
+                currentState.copy(isLoadingMorePayments = false)
+            }
+        }
     }
 
     suspend fun loadProjectDetail(projectId: Long): ProjectDetailState = withContext(Dispatchers.IO) {
-        val todayEpoch = todayFlow.value.toEpochDay()
-        val project = repository.getProjectFullSafe(projectId)
-        if (project == null) {
+        if (projectId <= 0L) {
             return@withContext ProjectDetailState(isLoading = false, project = null)
         }
-        val client = project.clientId?.let { repository.getClientFullSafe(it) }
-        val st = ProjectStatus.fromName(project.projectStatus)
-        val remaining = if (st == ProjectStatus.CANCELLED) 0.0 else (project.projectAmount - project.amountPaid).coerceAtLeast(0.0)
-        val payments = repository.observeIncomeForProject(projectId, 50).first()
-        val revPage = repository.getRevisionsPage(projectId, 50, 0)
-        ProjectDetailState(
-            isLoading = false,
-            project = project,
-            clientName = client?.name,
-            remainingAmount = remaining,
-            isOverdue = CareerRepository.isProjectOverdue(project, todayEpoch),
-            payments = payments,
-            revisions = revPage.items,
-            revisionsTotalCount = revPage.totalCount,
-            revisionsHasMore = revPage.hasMore
-        )
+        try {
+            val todayEpoch = todayFlow.value.toEpochDay()
+            val project = repository.getProjectFullSafe(projectId)
+                ?: return@withContext ProjectDetailState(isLoading = false, project = null)
+            val client = project.clientId?.let { repository.getClientFullSafe(it) }
+            val st = ProjectStatus.fromName(project.projectStatus)
+            val remaining = if (st == ProjectStatus.CANCELLED) 0.0 else (project.projectAmount - project.amountPaid).coerceAtLeast(0.0)
+            val payments = repository.observeIncomeForProject(projectId, 50).first()
+            val revPage = repository.getRevisionsPage(projectId, 50, 0)
+            ProjectDetailState(
+                isLoading = false,
+                errorMessage = null,
+                project = project,
+                clientName = client?.name,
+                remainingAmount = remaining,
+                isOverdue = CareerRepository.isProjectOverdue(project, todayEpoch),
+                payments = payments,
+                revisions = revPage.items,
+                revisionsTotalCount = revPage.totalCount,
+                revisionsHasMore = revPage.hasMore
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) currentCoroutineContext().ensureActive()
+            Log.e("MainViewModel", "loadProjectDetail($projectId) failed", t)
+            ProjectDetailState(
+                isLoading = false,
+                errorMessage = t.localizedMessage ?: "Failed to load project details."
+            )
+        }
     }
 
     suspend fun searchClientsForPicker(query: String, limit: Int = 50): List<ClientPickerOption> =
@@ -964,8 +1208,8 @@ class MainViewModel(
     // --- Mutations ---
 
     fun setCalendarDayStatus(epochDay: Long, status: CalendarStatus, note: String = "") {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("calendar_$epochDay") {
+            runSuspendSafe {
                 repository.setCalendarDayStatus(epochDay, status, note)
             }.onSuccess {
                 _events.tryEmit(UiEvent.ShowSnackbar("Calendar updated: ${status.label}"))
@@ -976,8 +1220,8 @@ class MainViewModel(
     }
 
     fun saveClient(client: ClientEntity, onSaved: (Long) -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_client_${client.id}") {
+            runSuspendSafe {
                 repository.saveClient(client)
             }.onSuccess { id ->
                 reloadClientsPage(reset = true)
@@ -990,8 +1234,8 @@ class MainViewModel(
     }
 
     fun deleteClient(clientId: Long, deleteAssociatedProjects: Boolean = false, onDeleted: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_client_$clientId") {
+            runSuspendSafe {
                 repository.deleteClientSafe(clientId, deleteAssociatedProjects)
             }.onSuccess {
                 reloadClientsPage(reset = true)
@@ -1006,8 +1250,8 @@ class MainViewModel(
     }
 
     fun saveProject(project: ProjectEntity, onSaved: (Long) -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_project_${project.id}") {
+            runSuspendSafe {
                 repository.saveProject(project)
             }.onSuccess { id ->
                 reloadProjectsPage(reset = true)
@@ -1021,8 +1265,8 @@ class MainViewModel(
     }
 
     fun deleteProject(projectId: Long, onDeleted: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_project_$projectId") {
+            runSuspendSafe {
                 repository.deleteProjectSafe(projectId)
             }.onSuccess {
                 reloadProjectsPage(reset = true)
@@ -1044,8 +1288,8 @@ class MainViewModel(
         notes: String = "",
         onRecorded: () -> Unit = {}
     ) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("pay_project_$projectId") {
+            runSuspendSafe {
                 repository.recordProjectPayment(projectId, amount, dateEpochDay, paymentMethod, notes)
             }.onSuccess {
                 reloadBudgetPage(reset = true)
@@ -1060,8 +1304,8 @@ class MainViewModel(
     }
 
     fun saveIncome(income: IncomeTransactionEntity, onSaved: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_income_${income.id}") {
+            runSuspendSafe {
                 repository.saveIncome(income)
             }.onSuccess {
                 reloadBudgetPage(reset = true)
@@ -1076,8 +1320,8 @@ class MainViewModel(
     }
 
     fun deleteIncome(incomeId: Long) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_income_$incomeId") {
+            runSuspendSafe {
                 repository.deleteIncome(incomeId)
             }.onSuccess {
                 reloadBudgetPage(reset = true)
@@ -1091,8 +1335,8 @@ class MainViewModel(
     }
 
     fun saveExpense(expense: ExpenseTransactionEntity, onSaved: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_expense_${expense.id}") {
+            runSuspendSafe {
                 repository.saveExpense(expense)
             }.onSuccess {
                 reloadBudgetPage(reset = true)
@@ -1105,8 +1349,8 @@ class MainViewModel(
     }
 
     fun deleteExpense(expenseId: Long) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_expense_$expenseId") {
+            runSuspendSafe {
                 repository.deleteExpense(expenseId)
             }.onSuccess {
                 reloadBudgetPage(reset = true)
@@ -1118,8 +1362,8 @@ class MainViewModel(
     }
 
     fun saveNote(note: NoteEntity, onSaved: (Long) -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_note_${note.id}") {
+            runSuspendSafe {
                 repository.saveNote(note)
             }.onSuccess { id ->
                 reloadNotesPage(reset = true)
@@ -1132,10 +1376,9 @@ class MainViewModel(
     }
 
     fun toggleNotePin(noteId: Long) {
-        viewModelScope.launch {
-            runCatching {
-                val note = repository.getNoteFullSafe(noteId) ?: return@runCatching
-                repository.saveNote(note.copy(isPinned = !note.isPinned))
+        runGuardedMutation("pin_note_$noteId") {
+            runSuspendSafe {
+                repository.toggleNotePin(noteId)
             }.onSuccess {
                 reloadNotesPage(reset = true)
             }.onFailure {
@@ -1145,8 +1388,8 @@ class MainViewModel(
     }
 
     fun deleteNote(noteId: Long, onDeleted: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_note_$noteId") {
+            runSuspendSafe {
                 repository.deleteNote(noteId)
             }.onSuccess {
                 reloadNotesPage(reset = true)
@@ -1165,8 +1408,8 @@ class MainViewModel(
         statusSnapshot: String = "",
         onAdded: () -> Unit = {}
     ) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("add_rev_$projectId") {
+            runSuspendSafe {
                 repository.addProjectRevision(projectId, summary, instructionsSnapshot, statusSnapshot)
             }.onSuccess {
                 _events.tryEmit(UiEvent.ShowSnackbar("Revision logged"))
@@ -1178,8 +1421,8 @@ class MainViewModel(
     }
 
     fun deleteProjectRevision(revisionId: Long, onDeleted: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_rev_$revisionId") {
+            runSuspendSafe {
                 repository.deleteProjectRevision(revisionId)
             }.onSuccess {
                 _events.tryEmit(UiEvent.ShowSnackbar("Revision removed"))
@@ -1191,8 +1434,8 @@ class MainViewModel(
     }
 
     fun saveGoal(goal: CareerGoalEntity, onSaved: (Long) -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_goal_${goal.id}") {
+            runSuspendSafe {
                 repository.saveGoal(goal)
             }.onSuccess { id ->
                 reloadGoalsPage(reset = true)
@@ -1205,8 +1448,8 @@ class MainViewModel(
     }
 
     fun deleteGoal(goalId: Long, onDeleted: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("delete_goal_$goalId") {
+            runSuspendSafe {
                 repository.deleteGoal(goalId)
             }.onSuccess {
                 reloadGoalsPage(reset = true)
@@ -1219,8 +1462,8 @@ class MainViewModel(
     }
 
     fun saveEditorProfile(profile: EditorProfileEntity, onSaved: () -> Unit = {}) {
-        viewModelScope.launch {
-            runCatching {
+        runGuardedMutation("save_profile") {
+            runSuspendSafe {
                 repository.saveEditorProfile(profile)
             }.onSuccess {
                 _events.tryEmit(UiEvent.ShowSnackbar("Editor profile updated"))
@@ -1234,10 +1477,13 @@ class MainViewModel(
     fun autoSaveEditorProfile(profile: EditorProfileEntity, onAutoSaved: () -> Unit = {}) {
         if (profile.name.isBlank() || profile.brandName.isBlank()) return
         viewModelScope.launch {
-            runCatching {
+            runSuspendSafe {
                 repository.saveEditorProfile(profile)
             }.onSuccess {
                 onAutoSaved()
+            }.onFailure { err ->
+                saveCoordinator.reportFailed("Editor profile auto-save", err.message ?: "Save failed")
+                _events.tryEmit(UiEvent.ShowSnackbar(err.message ?: "Auto-save failed", isError = true))
             }
         }
     }
@@ -1246,7 +1492,11 @@ class MainViewModel(
 
     fun saveClientDraft(draft: ClientFormDraft) {
         val dm = draftManager ?: return
-        viewModelScope.launch { dm.saveClientDraft(draft) }
+        viewModelScope.launch {
+            dm.saveClientDraft(draft).onFailure { err ->
+                saveCoordinator.reportFailed("Client draft", err.message ?: "Draft save failed")
+            }
+        }
     }
 
     suspend fun getClientDraft(clientId: Long?): ClientFormDraft? =
@@ -1259,7 +1509,11 @@ class MainViewModel(
 
     fun saveProjectDraft(draft: ProjectFormDraft) {
         val dm = draftManager ?: return
-        viewModelScope.launch { dm.saveProjectDraft(draft) }
+        viewModelScope.launch {
+            dm.saveProjectDraft(draft).onFailure { err ->
+                saveCoordinator.reportFailed("Project draft", err.message ?: "Draft save failed")
+            }
+        }
     }
 
     suspend fun getProjectDraft(projectId: Long?): ProjectFormDraft? =
@@ -1272,7 +1526,11 @@ class MainViewModel(
 
     fun saveNoteDraft(draft: NoteFormDraft) {
         val dm = draftManager ?: return
-        viewModelScope.launch { dm.saveNoteDraft(draft) }
+        viewModelScope.launch {
+            dm.saveNoteDraft(draft).onFailure { err ->
+                saveCoordinator.reportFailed("Note draft", err.message ?: "Draft save failed")
+            }
+        }
     }
 
     suspend fun getNoteDraft(noteId: Long?): NoteFormDraft? =
@@ -1285,7 +1543,11 @@ class MainViewModel(
 
     fun updateSettings(settings: AppSettingsEntity) {
         viewModelScope.launch {
-            repository.updateSettings(settings)
+            runSuspendSafe {
+                repository.updateSettings(settings)
+            }.onFailure { err ->
+                _events.tryEmit(UiEvent.ShowSnackbar(err.message ?: "Failed to save settings", isError = true))
+            }
         }
     }
 
@@ -1350,6 +1612,142 @@ class MainViewModel(
         }
     }
 
+    // --- Automatic Local Safety Backups & ViewModel-Scoped Backup/Restore/Export ---
+
+    private suspend fun refreshAutoBackupsInternal() {
+        val vault = autoBackupVault ?: return
+        _autoBackups.value = runSuspendSafe { vault.listVerifiedSnapshots() }.getOrDefault(emptyList())
+    }
+
+    fun refreshAutoBackups() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshAutoBackupsInternal()
+        }
+    }
+
+    fun createSafetyBackupNow(reason: String = "Manual safety backup", onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        val vault = autoBackupVault
+        if (vault == null) {
+            onDone(false, "Automatic backup vault unavailable.")
+            return
+        }
+        viewModelScope.launch {
+            if (!backupMutex.tryLock()) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Another backup or restore is already running.", isError = true))
+                return@launch
+            }
+            _isBackupBusy.value = true
+            _backupProgressLabel.value = "Creating safety backup…"
+            try {
+                val res = vault.createSnapshot(repository, reason = reason, isAutomatic = false)
+                res.onSuccess { snap ->
+                    refreshAutoBackupsInternal()
+                    val msg = "Safety backup saved (${Formatters.formatFileSize(snap.byteSize)}, verified)"
+                    saveCoordinator.reportSaved("Safety backup")
+                    _events.tryEmit(UiEvent.ShowSnackbar(msg))
+                    onDone(true, msg)
+                }.onFailure { err ->
+                    val msg = err.message ?: "Safety backup failed"
+                    saveCoordinator.reportFailed("Safety backup", msg)
+                    _events.tryEmit(UiEvent.ShowSnackbar(msg, isError = true))
+                    onDone(false, msg)
+                }
+            } finally {
+                _isBackupBusy.value = false
+                _backupProgressLabel.value = null
+                backupMutex.unlock()
+            }
+        }
+    }
+
+    fun restoreFromAutoBackup(
+        snapshotId: String,
+        mode: RestoreMode = RestoreMode.REPLACE_ALL,
+        onDone: (Boolean, String) -> Unit = { _, _ -> }
+    ) {
+        val vault = autoBackupVault ?: return
+        viewModelScope.launch {
+            if (!backupMutex.tryLock()) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Another backup or restore is already running.", isError = true))
+                return@launch
+            }
+            _isBackupBusy.value = true
+            _backupProgressLabel.value = "Restoring verified safety backup…"
+            try {
+                val res = saveCoordinator.withSerializedWrite("Restoring safety backup") {
+                    vault.restoreSnapshot(snapshotId, repository, mode)
+                }
+                res.onSuccess { summary ->
+                    cachedAnalyticsSeries = null
+                    reloadAllPagedLists()
+                    refreshAutoBackupsInternal()
+                    _dbHealthIssue.value = null
+                    val msg = "Restored ${summary.insertedCount} record(s) safely from verified backup."
+                    _events.tryEmit(UiEvent.ShowSnackbar(msg))
+                    onDone(true, msg)
+                }.onFailure { err ->
+                    val msg = err.message ?: "Restore failed — existing data unchanged."
+                    _events.tryEmit(UiEvent.ShowSnackbar(msg, isError = true))
+                    onDone(false, msg)
+                }
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                val msg = err.message ?: "Restore failed — existing data unchanged."
+                _events.tryEmit(UiEvent.ShowSnackbar(msg, isError = true))
+                onDone(false, msg)
+            } finally {
+                _isBackupBusy.value = false
+                _backupProgressLabel.value = null
+                backupMutex.unlock()
+            }
+        }
+    }
+
+    fun deleteAutoBackup(snapshotId: String) {
+        val vault = autoBackupVault ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            vault.deleteSnapshot(snapshotId)
+            refreshAutoBackupsInternal()
+        }
+    }
+
+    /**
+     * Executes backup/restore/export inside viewModelScope with mutual exclusion so
+     * rotating the screen or pressing back does NOT abort an in-progress save.
+     */
+    fun runManagedBackupTask(
+        label: String,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> },
+        block: suspend () -> String
+    ) {
+        viewModelScope.launch {
+            if (!backupMutex.tryLock()) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Another backup or export is already running.", isError = true))
+                return@launch
+            }
+            _isBackupBusy.value = true
+            _backupProgressLabel.value = label
+            try {
+                val msg = withContext(Dispatchers.IO) { block() }
+                saveCoordinator.reportSaved(label)
+                _events.tryEmit(UiEvent.ShowSnackbar(msg))
+                onComplete(true, msg)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val msg = t.message ?: "$label failed"
+                CrashLogHelper.recordError(category = "BACKUP_TASK", message = "$label: $msg", throwable = t)
+                saveCoordinator.reportFailed(label, msg)
+                _events.tryEmit(UiEvent.ShowSnackbar(msg, isError = true))
+                onComplete(false, msg)
+            } finally {
+                _isBackupBusy.value = false
+                _backupProgressLabel.value = null
+                backupMutex.unlock()
+            }
+        }
+    }
+
     // --- Streaming Backup / Restore / CSV Export ---
 
     suspend fun writeBackupStreaming(outputStream: OutputStream) {
@@ -1364,8 +1762,20 @@ class MainViewModel(
         inputStream: InputStream,
         mode: RestoreMode
     ): RestoreSummary {
-        val summary = backupExportManager.restoreBackupStreaming(inputStream, repository, mode)
+        // Create pre-restore safety snapshot before a destructive REPLACE_ALL when safe
+        if (mode == RestoreMode.REPLACE_ALL && autoBackupVault != null) {
+            val counts = runSuspendSafe { repository.db.dashboardAggregateDao().getStorageRecordCounts() }.getOrNull()
+            if (counts != null && counts.totalRecords in 1..AutoBackupVault.MAX_AUTO_BACKUP_RECORDS) {
+                runSuspendSafe { autoBackupVault.createSnapshot(repository, reason = "Pre-restore safety copy", isAutomatic = false) }
+            }
+        }
+        val summary = saveCoordinator.withSerializedWrite("Restoring backup") {
+            backupExportManager.restoreBackupStreaming(inputStream, repository, mode)
+        }
+        cachedAnalyticsSeries = null
         reloadAllPagedLists()
+        refreshAutoBackupsInternal()
+        _dbHealthIssue.value = null
         return summary
     }
 

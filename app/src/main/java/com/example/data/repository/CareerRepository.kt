@@ -2,14 +2,20 @@ package com.example.data.repository
 
 import android.content.Context
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.database.sqlite.SQLiteCantOpenDatabaseException
 import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteFullException
+import android.util.Log
 import androidx.room.withTransaction
+import com.example.data.backup.AutoBackupVault
 import com.example.data.local.AppDatabase
 import com.example.data.local.DraftManager
 import com.example.data.local.PreferencesDataStore
+import com.example.data.local.SaveCoordinator
+import com.example.data.local.SaveValidators
+import com.example.data.local.dao.ClientDetailPreviewRow
 import com.example.data.local.dao.ClientSummaryRow
 import com.example.data.local.dao.ClientTypeBreakdownAggregate
 import com.example.data.local.dao.ExpenseSummaryRow
@@ -41,9 +47,13 @@ import com.example.data.model.ProjectStatus
 import com.example.data.model.VideoCategory
 import com.example.ui.state.FinancialPeriodPoint
 import com.example.ui.state.VideoOutputPeriodPoint
+import com.example.util.CrashLogHelper
 import com.example.util.DEFAULT_JOURNEY_START_DATE
 import com.example.util.Formatters
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,7 +75,9 @@ data class PagedResult<T>(
 
 class CareerRepository(
     val db: AppDatabase,
-    private val prefs: PreferencesDataStore
+    private val prefs: PreferencesDataStore,
+    val saveCoordinator: SaveCoordinator = SaveCoordinator(),
+    private val autoBackupVault: AutoBackupVault? = null
 ) {
     private val editorDao = db.editorProfileDao()
     private val clientDao = db.clientDao()
@@ -87,20 +99,32 @@ class CareerRepository(
     }
 
     private fun reportDbError(operation: String, error: Throwable) {
+        if (error is CancellationException) return
         val friendly = when (error) {
             is SQLiteFullException -> "Device storage is full during $operation. Free up space."
             is SQLiteBlobTooBigException -> "Record field exceeded SQLite window limit during $operation."
-            is SQLiteDatabaseCorruptException -> "Database integrity issue detected during $operation. Run Integrity Check in Storage Management."
+            is SQLiteDatabaseCorruptException -> "Database integrity issue detected during $operation. Run Integrity Check in Backup & Storage."
+            is SQLiteCantOpenDatabaseException -> "Database could not be opened during $operation. Your data was not deleted."
             is SQLiteConstraintException -> "Database relation constraint prevented $operation."
+            is OutOfMemoryError -> "Low memory prevented $operation. Close other apps and try again."
             is SQLiteException -> "Database error during $operation: ${error.localizedMessage ?: "unknown SQLite error"}"
             else -> "Storage error during $operation: ${error.localizedMessage ?: "unknown error"}"
         }
+        CrashLogHelper.recordError(category = "DB_ERROR", message = "$operation: $friendly", throwable = error)
         _lastStorageError.value = friendly
     }
 
-    val editorProfile: Flow<EditorProfileEntity> = editorDao.observeProfile()
-        .map { it ?: EditorProfileEntity(officialStartDateEpochDay = DEFAULT_JOURNEY_START_DATE.toEpochDay()) }
+    // Header observation avoids loading multi-MB profile text blobs inside a single CursorWindow tick
+    val editorProfile: Flow<EditorProfileEntity> = editorDao.observeProfileHeader()
+        .map { header ->
+            if (header == null) {
+                EditorProfileEntity(officialStartDateEpochDay = DEFAULT_JOURNEY_START_DATE.toEpochDay())
+            } else {
+                getEditorProfileFullSafe()
+            }
+        }
         .catch { err ->
+            if (err is CancellationException) throw err
             if (err is SQLiteBlobTooBigException) {
                 emit(getEditorProfileFullSafe())
             } else {
@@ -207,48 +231,131 @@ class CareerRepository(
             .flowOn(Dispatchers.IO)
 
     fun observeClient(clientId: Long): Flow<ClientEntity?> =
-        clientDao.observeClientById(clientId).flowOn(Dispatchers.IO)
+        clientDao.observeClientById(clientId)
+            .catch { err ->
+                Log.e("CareerRepository", "observeClient($clientId) failed", err)
+                reportDbError("observing client profile", err)
+                emit(null)
+            }
+            .flowOn(Dispatchers.IO)
 
     fun observeClientSummary(clientId: Long): Flow<ClientSummaryRow?> =
-        clientDao.observeClientSummary(clientId).flowOn(Dispatchers.IO)
+        clientDao.observeClientSummary(clientId)
+            .catch { err ->
+                Log.e("CareerRepository", "observeClientSummary($clientId) failed", err)
+                reportDbError("computing client summary", err)
+                emit(null)
+            }
+            .flowOn(Dispatchers.IO)
 
     fun observeProject(projectId: Long): Flow<ProjectEntity?> =
-        projectDao.observeProjectById(projectId).flowOn(Dispatchers.IO)
+        projectDao.observeProjectById(projectId)
+            .catch { err ->
+                Log.e("CareerRepository", "observeProject($projectId) failed", err)
+                reportDbError("observing project", err)
+                emit(null)
+            }
+            .flowOn(Dispatchers.IO)
 
     fun observeProjectsForClient(clientId: Long, limit: Int = 50): Flow<List<ProjectEntity>> =
-        projectDao.observeProjectsForClient(clientId, limit).flowOn(Dispatchers.IO)
+        projectDao.observeProjectsForClient(clientId, limit)
+            .catch { err ->
+                Log.e("CareerRepository", "observeProjectsForClient($clientId) failed", err)
+                reportDbError("loading client projects", err)
+                emit(emptyList())
+            }
+            .flowOn(Dispatchers.IO)
 
     fun observeIncomeForClient(clientId: Long, limit: Int = 50): Flow<List<IncomeTransactionEntity>> =
-        incomeDao.observeIncomeForClient(clientId, limit).flowOn(Dispatchers.IO)
+        incomeDao.observeIncomeForClient(clientId, limit)
+            .catch { err ->
+                Log.e("CareerRepository", "observeIncomeForClient($clientId) failed", err)
+                reportDbError("loading client payments", err)
+                emit(emptyList())
+            }
+            .flowOn(Dispatchers.IO)
 
     fun observeIncomeForProject(projectId: Long, limit: Int = 50): Flow<List<IncomeTransactionEntity>> =
-        incomeDao.observeIncomeForProject(projectId, limit).flowOn(Dispatchers.IO)
+        incomeDao.observeIncomeForProject(projectId, limit)
+            .catch { err ->
+                Log.e("CareerRepository", "observeIncomeForProject($projectId) failed", err)
+                reportDbError("loading project payments", err)
+                emit(emptyList())
+            }
+            .flowOn(Dispatchers.IO)
 
     fun observeRevisionsForProject(projectId: Long, limit: Int = 50): Flow<List<ProjectRevisionEntity>> =
-        revisionDao.observeRevisionsForProject(projectId, limit).flowOn(Dispatchers.IO)
+        revisionDao.observeRevisionsForProject(projectId, limit)
+            .catch { err ->
+                Log.e("CareerRepository", "observeRevisionsForProject($projectId) failed", err)
+                reportDbError("loading project revisions", err)
+                emit(emptyList())
+            }
+            .flowOn(Dispatchers.IO)
 
     private suspend inline fun <T> safeDbWrite(
         operation: String = "database write",
+        triggerAutoBackup: Boolean = true,
+        clearErrorOnSuccess: Boolean = true,
         crossinline block: suspend () -> T
     ): T = withContext(Dispatchers.IO) {
-        try {
-            block().also { _lastStorageError.value = null }
-        } catch (e: SQLiteFullException) {
-            val msg = "Device storage is full. Free up space and try again."
-            _lastStorageError.value = msg
-            throw IllegalStateException(msg, e)
-        } catch (e: SQLiteBlobTooBigException) {
-            val msg = "Entry exceeds single SQLite record buffer ($operation)."
-            _lastStorageError.value = msg
-            throw IllegalStateException(msg, e)
-        } catch (e: SQLiteDatabaseCorruptException) {
-            val msg = "Database integrity warning during $operation. Run Integrity Check."
-            _lastStorageError.value = msg
-            throw IllegalStateException(msg, e)
-        } catch (e: SQLiteException) {
-            val msg = "Database storage error: ${e.localizedMessage ?: "unable to save"}"
-            _lastStorageError.value = msg
-            throw IllegalStateException(msg, e)
+        saveCoordinator.withSerializedWrite(
+            label = operation.replaceFirstChar { it.uppercase() },
+            markDataChanged = triggerAutoBackup
+        ) {
+            try {
+                val result = block()
+                if (clearErrorOnSuccess) {
+                    _lastStorageError.value = null
+                }
+                if (triggerAutoBackup) {
+                    autoBackupVault?.scheduleAutoBackup(this@CareerRepository, reason = "After $operation")
+                }
+                result
+            } catch (ce: CancellationException) {
+                if (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == false) {
+                    throw ce
+                }
+                val msg = "Database connection was closed or interrupted during $operation. Existing saved data is preserved."
+                CrashLogHelper.recordError(category = "DB_CLOSED", message = "$operation: $msg", throwable = ce)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, ce)
+            } catch (e: SQLiteFullException) {
+                val msg = "Device storage is full. Free up space and try again."
+                CrashLogHelper.recordError(category = "DB_FULL", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            } catch (e: SQLiteBlobTooBigException) {
+                val msg = "Entry exceeds single SQLite record buffer ($operation)."
+                CrashLogHelper.recordError(category = "DB_BLOB_TOO_BIG", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            } catch (e: SQLiteDatabaseCorruptException) {
+                val msg = "Database integrity warning during $operation. Run Integrity Check."
+                CrashLogHelper.recordError(category = "DB_CORRUPT", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            } catch (e: SQLiteCantOpenDatabaseException) {
+                val msg = "Storage temporarily unavailable during $operation. Your data was preserved."
+                CrashLogHelper.recordError(category = "DB_CANT_OPEN", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            } catch (e: SQLiteConstraintException) {
+                val msg = "Could not complete $operation due to a linked record constraint."
+                CrashLogHelper.recordError(category = "DB_CONSTRAINT", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            } catch (e: OutOfMemoryError) {
+                val msg = "Low memory during $operation. Existing saved data is safe."
+                CrashLogHelper.recordError(category = "DB_OOM", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            } catch (e: SQLiteException) {
+                val msg = "Database storage error: ${e.localizedMessage ?: "unable to save"}"
+                CrashLogHelper.recordError(category = "DB_SQLITE", message = "$operation: $msg", throwable = e)
+                _lastStorageError.value = msg
+                throw IllegalStateException(msg, e)
+            }
         }
     }
 
@@ -259,15 +366,16 @@ class CareerRepository(
         fetchChunk: suspend (start1Based: Int, len: Int) -> String?
     ): String {
         if (totalLength <= 0) return ""
-        val chunkSize = 250_000
+        val chunkSize = 180_000
         if (totalLength <= chunkSize) {
             return fetchChunk(1, totalLength).orEmpty()
         }
-        val sb = StringBuilder(totalLength)
+        val sb = StringBuilder(totalLength.coerceAtMost(2_000_000))
         var pos = 1
         while (pos <= totalLength) {
             val len = minOf(chunkSize, totalLength - pos + 1)
-            sb.append(fetchChunk(pos, len).orEmpty())
+            val part = fetchChunk(pos, len).orEmpty()
+            sb.append(part)
             pos += len
         }
         return sb.toString()
@@ -276,50 +384,180 @@ class CareerRepository(
     suspend fun getEditorProfileFullSafe(): EditorProfileEntity = withContext(Dispatchers.IO) {
         try {
             editorDao.getProfileOnce() ?: EditorProfileEntity()
-        } catch (_: SQLiteBlobTooBigException) {
-            val header = editorDao.getProfileHeaderOnce() ?: EditorProfileEntity()
-            val notesLen = editorDao.getPersonalNotesLength() ?: 0
-            val expLen = editorDao.getExperienceLength() ?: 0
-            val notes = readTextChunked(notesLen) { s, l -> editorDao.getPersonalNotesChunk(s, l) }
-            val exp = readTextChunked(expLen) { s, l -> editorDao.getExperienceChunk(s, l) }
-            header.copy(professionalExperience = exp, personalNotes = notes)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Direct editor profile read failed, attempting chunked recovery", err)
+            try {
+                val header = editorDao.getProfileHeaderOnce() ?: EditorProfileEntity()
+                val notesLen = editorDao.getPersonalNotesLength() ?: 0
+                val expLen = editorDao.getExperienceLength() ?: 0
+                val notes = readTextChunked(notesLen) { s, l -> editorDao.getPersonalNotesChunk(s, l) }
+                val exp = readTextChunked(expLen) { s, l -> editorDao.getExperienceChunk(s, l) }
+                header.copy(professionalExperience = exp, personalNotes = notes)
+            } catch (fallbackErr: Throwable) {
+                if (fallbackErr is CancellationException) throw fallbackErr
+                Log.e("CareerRepository", "Chunked editor profile recovery failed", fallbackErr)
+                reportDbError("reading editor profile", fallbackErr)
+                EditorProfileEntity()
+            }
+        }
+    }
+
+    suspend fun getClientHeaderSafe(clientId: Long): ClientEntity? = withContext(Dispatchers.IO) {
+        if (clientId <= 0L) return@withContext null
+        try {
+            clientDao.getClientHeaderOnce(clientId)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Header client($clientId) read failed", err)
+            null
+        }
+    }
+
+    suspend fun getProjectHeaderSafe(projectId: Long): ProjectEntity? = withContext(Dispatchers.IO) {
+        if (projectId <= 0L) return@withContext null
+        try {
+            projectDao.getProjectHeaderOnce(projectId)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Header project($projectId) read failed", err)
+            null
         }
     }
 
     suspend fun getClientFullSafe(clientId: Long): ClientEntity? = withContext(Dispatchers.IO) {
+        if (clientId <= 0L) return@withContext null
         try {
             clientDao.getClientByIdOnce(clientId)
-        } catch (_: SQLiteBlobTooBigException) {
-            val header = clientDao.getClientHeaderOnce(clientId) ?: return@withContext null
-            val instLen = clientDao.getInstructionsLength(clientId) ?: 0
-            val notesLen = clientDao.getNotesLength(clientId) ?: 0
-            val instructions = readTextChunked(instLen) { s, l -> clientDao.getInstructionsChunk(clientId, s, l) }
-            val notes = readTextChunked(notesLen) { s, l -> clientDao.getNotesChunk(clientId, s, l) }
-            header.copy(instructions = instructions, additionalNotes = notes)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Direct client($clientId) read failed, attempting chunked recovery", err)
+            try {
+                val header = clientDao.getClientHeaderOnce(clientId) ?: return@withContext null
+                val instLen = clientDao.getInstructionsLength(clientId) ?: 0
+                val notesLen = clientDao.getNotesLength(clientId) ?: 0
+                val instructions = readTextChunked(instLen) { s, l -> clientDao.getInstructionsChunk(clientId, s, l) }
+                val notes = readTextChunked(notesLen) { s, l -> clientDao.getNotesChunk(clientId, s, l) }
+                header.copy(instructions = instructions, additionalNotes = notes)
+            } catch (fallbackErr: Throwable) {
+                if (fallbackErr is CancellationException) throw fallbackErr
+                Log.e("CareerRepository", "Chunked client($clientId) recovery failed", fallbackErr)
+                reportDbError("reading client record", fallbackErr)
+                null
+            }
         }
     }
 
+    suspend fun getClientDetailPreviewSafe(clientId: Long): ClientDetailPreviewRow? = withContext(Dispatchers.IO) {
+        if (clientId <= 0L) return@withContext null
+        try {
+            clientDao.getClientDetailPreviewOnce(clientId)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Preview client($clientId) query failed, falling back to header", err)
+            try {
+                val header = clientDao.getClientHeaderOnce(clientId) ?: return@withContext null
+                val instLen = runCatching { clientDao.getInstructionsLength(clientId) ?: 0 }.getOrDefault(0)
+                val notesLen = runCatching { clientDao.getNotesLength(clientId) ?: 0 }.getOrDefault(0)
+                val instPreview = if (instLen > 0) {
+                    runCatching { clientDao.getInstructionsChunk(clientId, 1, minOf(4001, instLen)).orEmpty() }.getOrDefault("")
+                } else ""
+                val notesPreview = if (notesLen > 0) {
+                    runCatching { clientDao.getNotesChunk(clientId, 1, minOf(4001, notesLen)).orEmpty() }.getOrDefault("")
+                } else ""
+                ClientDetailPreviewRow(
+                    id = header.id,
+                    name = header.name,
+                    platform = header.platform,
+                    clientType = header.clientType,
+                    mobileNumber = header.mobileNumber,
+                    firstProjectDateEpochDay = header.firstProjectDateEpochDay,
+                    instructionsPreview = instPreview,
+                    instructionsLength = instLen,
+                    preferredEditingStyle = header.preferredEditingStyle,
+                    perVideoPrice = header.perVideoPrice,
+                    additionalNotesPreview = notesPreview,
+                    additionalNotesLength = notesLen,
+                    createdAtMillis = header.createdAtMillis,
+                    updatedAtMillis = header.updatedAtMillis
+                )
+            } catch (fallbackErr: Throwable) {
+                if (fallbackErr is CancellationException) throw fallbackErr
+                Log.e("CareerRepository", "Fallback client($clientId) preview failed", fallbackErr)
+                reportDbError("reading client details", fallbackErr)
+                throw IllegalStateException("Unable to load client details from storage.", fallbackErr)
+            }
+        }
+    }
+
+    suspend fun getClientSummaryOnce(clientId: Long): ClientSummaryRow? = withContext(Dispatchers.IO) {
+        if (clientId <= 0L) return@withContext null
+        clientDao.getClientSummaryOnce(clientId)
+    }
+
+    suspend fun getClientProjectsPage(
+        clientId: Long,
+        limit: Int = 50,
+        offset: Int = 0
+    ): PagedResult<ProjectSummaryRow> = withContext(Dispatchers.IO) {
+        if (clientId <= 0L) return@withContext PagedResult(emptyList(), 0, false)
+        val total = projectDao.countProjectsForClient(clientId)
+        val rows = projectDao.getProjectSummariesForClientPage(clientId, limit, offset)
+        PagedResult(items = rows, totalCount = total, hasMore = offset + rows.size < total)
+    }
+
+    suspend fun getClientIncomePage(
+        clientId: Long,
+        limit: Int = 50,
+        offset: Int = 0
+    ): PagedResult<IncomeSummaryRow> = withContext(Dispatchers.IO) {
+        if (clientId <= 0L) return@withContext PagedResult(emptyList(), 0, false)
+        val total = incomeDao.countIncomeForClient(clientId)
+        val rows = incomeDao.getIncomeSummariesForClientPage(clientId, limit, offset)
+        PagedResult(items = rows, totalCount = total, hasMore = offset + rows.size < total)
+    }
+
     suspend fun getProjectFullSafe(projectId: Long): ProjectEntity? = withContext(Dispatchers.IO) {
+        if (projectId <= 0L) return@withContext null
         try {
             projectDao.getProjectByIdOnce(projectId)
-        } catch (_: SQLiteBlobTooBigException) {
-            val header = projectDao.getProjectHeaderOnce(projectId) ?: return@withContext null
-            val fbLen = projectDao.getFeedbackLength(projectId) ?: 0
-            val notesLen = projectDao.getNotesLength(projectId) ?: 0
-            val feedback = readTextChunked(fbLen) { s, l -> projectDao.getFeedbackChunk(projectId, s, l) }
-            val notes = readTextChunked(notesLen) { s, l -> projectDao.getNotesChunk(projectId, s, l) }
-            header.copy(clientFeedback = feedback, additionalNotes = notes)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Direct project($projectId) read failed, attempting chunked recovery", err)
+            try {
+                val header = projectDao.getProjectHeaderOnce(projectId) ?: return@withContext null
+                val fbLen = projectDao.getFeedbackLength(projectId) ?: 0
+                val notesLen = projectDao.getNotesLength(projectId) ?: 0
+                val feedback = readTextChunked(fbLen) { s, l -> projectDao.getFeedbackChunk(projectId, s, l) }
+                val notes = readTextChunked(notesLen) { s, l -> projectDao.getNotesChunk(projectId, s, l) }
+                header.copy(clientFeedback = feedback, additionalNotes = notes)
+            } catch (fallbackErr: Throwable) {
+                if (fallbackErr is CancellationException) throw fallbackErr
+                Log.e("CareerRepository", "Chunked project($projectId) recovery failed", fallbackErr)
+                reportDbError("reading project record", fallbackErr)
+                null
+            }
         }
     }
 
     suspend fun getNoteFullSafe(noteId: Long): NoteEntity? = withContext(Dispatchers.IO) {
+        if (noteId <= 0L) return@withContext null
         try {
             noteDao.getNoteByIdOnce(noteId)
-        } catch (_: SQLiteBlobTooBigException) {
-            val header = noteDao.getNoteHeaderOnce(noteId) ?: return@withContext null
-            val contentLen = noteDao.getNoteContentLength(noteId) ?: 0
-            val content = readTextChunked(contentLen) { s, l -> noteDao.getNoteContentChunk(noteId, s, l) }
-            header.copy(content = content)
+        } catch (err: Throwable) {
+            if (err is CancellationException) throw err
+            Log.w("CareerRepository", "Direct note($noteId) read failed, attempting chunked recovery", err)
+            try {
+                val header = noteDao.getNoteHeaderOnce(noteId) ?: return@withContext null
+                val contentLen = noteDao.getNoteContentLength(noteId) ?: 0
+                val content = readTextChunked(contentLen) { s, l -> noteDao.getNoteContentChunk(noteId, s, l) }
+                header.copy(content = content)
+            } catch (fallbackErr: Throwable) {
+                if (fallbackErr is CancellationException) throw fallbackErr
+                Log.e("CareerRepository", "Chunked note($noteId) recovery failed", fallbackErr)
+                reportDbError("reading note record", fallbackErr)
+                null
+            }
         }
     }
 
@@ -517,23 +755,24 @@ class CareerRepository(
     suspend fun getYearlyFinancialSeries(today: LocalDate, startDate: LocalDate): List<FinancialPeriodPoint> =
         withContext(Dispatchers.IO) {
             val minYear = listOfNotNull(
-                incomeDao.getMinIncomeEpochDay()?.let { LocalDate.ofEpochDay(it).year },
-                expenseDao.getMinExpenseEpochDay()?.let { LocalDate.ofEpochDay(it).year },
+                incomeDao.getMinIncomeEpochDay()?.let { Formatters.safeLocalDate(it, startDate).year },
+                expenseDao.getMinExpenseEpochDay()?.let { Formatters.safeLocalDate(it, startDate).year },
                 startDate.year,
                 today.year
-            ).min()
+            ).min().coerceAtLeast(1970)
             val maxYear = listOfNotNull(
-                incomeDao.getMaxIncomeEpochDay()?.let { LocalDate.ofEpochDay(it).year },
-                expenseDao.getMaxExpenseEpochDay()?.let { LocalDate.ofEpochDay(it).year },
+                incomeDao.getMaxIncomeEpochDay()?.let { Formatters.safeLocalDate(it, today).year },
+                expenseDao.getMaxExpenseEpochDay()?.let { Formatters.safeLocalDate(it, today).year },
                 today.year
-            ).max()
+            ).max().coerceAtMost(2200)
 
-            val yearsToShow = ((minYear..maxYear).toList()).takeLast(6)
+            val safeMin = minOf(minYear, maxYear)
+            val yearsToShow = ((safeMin..maxYear).toList()).takeLast(6)
             yearsToShow.map { year ->
                 val start = LocalDate.of(year, 1, 1).toEpochDay()
                 val end = LocalDate.of(year, 12, 31).toEpochDay()
-                val inc = incomeDao.sumIncomeInRange(start, end)
-                val exp = expenseDao.sumExpensesInRange(start, end)
+                val inc = SaveValidators.safeFiniteDouble(incomeDao.sumIncomeInRange(start, end))
+                val exp = SaveValidators.safeFiniteDouble(expenseDao.sumExpensesInRange(start, end))
                 FinancialPeriodPoint(label = year.toString(), income = inc, expense = exp)
             }
         }
@@ -555,8 +794,8 @@ class CareerRepository(
 
     // --- Mutations ---
 
-    suspend fun ensureDefaultsExist() = safeDbWrite("initializing defaults") {
-        if (editorDao.getProfileOnce() == null) {
+    suspend fun ensureDefaultsExist() = safeDbWrite("initializing defaults", triggerAutoBackup = false, clearErrorOnSuccess = false) {
+        if (editorDao.getProfileHeaderOnce() == null) {
             editorDao.upsertProfile(EditorProfileEntity())
         }
         if (settingsDao.getSettingsOnce() == null) {
@@ -567,12 +806,14 @@ class CareerRepository(
     suspend fun saveEditorProfile(profile: EditorProfileEntity) = safeDbWrite("saving editor profile") {
         require(profile.name.isNotBlank()) { "Editor name is required." }
         require(profile.brandName.isNotBlank()) { "Brand name is required." }
+        SaveValidators.requireValidEpochDay(profile.officialStartDateEpochDay, "Official start date")
         editorDao.upsertProfile(profile.copy(id = 1, updatedAtMillis = System.currentTimeMillis()))
     }
 
     suspend fun saveClient(client: ClientEntity): Long = safeDbWrite("saving client") {
         require(client.name.isNotBlank()) { "Client name is required." }
-        require(client.perVideoPrice >= 0.0) { "Per video price cannot be negative." }
+        SaveValidators.requireFiniteNonNegative(client.perVideoPrice, "Per video price")
+        client.firstProjectDateEpochDay?.let { SaveValidators.requireValidEpochDay(it, "First project date") }
         val now = System.currentTimeMillis()
         if (client.id == 0L) {
             clientDao.insertClient(client.copy(createdAtMillis = now, updatedAtMillis = now))
@@ -599,14 +840,14 @@ class CareerRepository(
 
     suspend fun saveProject(project: ProjectEntity): Long = safeDbWrite("saving project") {
         require(project.title.isNotBlank()) { "Project title is required." }
-        require(project.projectAmount >= 0.0) { "Project amount cannot be negative." }
+        SaveValidators.requireFiniteNonNegative(project.projectAmount, "Project amount")
+        SaveValidators.requireValidEpochDay(project.projectDateEpochDay, "Project date")
+        project.deadlineEpochDay?.let { SaveValidators.requireValidEpochDay(it, "Deadline") }
         val category = VideoCategory.fromName(project.category)
         if (category == VideoCategory.CLIENT_VIDEO) {
             require(project.clientId != null) { "A client must be selected for commissioned projects." }
         }
-        if (project.clientRating != null) {
-            require(project.clientRating in 1..10) { "Client rating must be between 1 and 10." }
-        }
+        SaveValidators.requireValidRating(project.clientRating)
 
         val now = System.currentTimeMillis()
         db.withTransaction {
@@ -646,6 +887,7 @@ class CareerRepository(
     }
 
     suspend fun setCalendarDayStatus(epochDay: Long, status: CalendarStatus, note: String = "") = safeDbWrite("updating calendar") {
+        SaveValidators.requireValidEpochDay(epochDay, "Calendar date")
         val now = System.currentTimeMillis()
         if (status == CalendarStatus.NOT_MARKED && note.isBlank()) {
             calendarDao.deleteCalendarDay(epochDay)
@@ -668,7 +910,8 @@ class CareerRepository(
         paymentMethod: PaymentMethod,
         notes: String = ""
     ): Long = safeDbWrite("recording project payment") {
-        require(amount > 0.0) { "Payment amount must be greater than zero." }
+        SaveValidators.requireFinitePositive(amount, "Payment amount")
+        SaveValidators.requireValidEpochDay(dateEpochDay, "Payment date")
         val now = System.currentTimeMillis()
         db.withTransaction {
             val project = projectDao.getProjectHeaderOnce(projectId)
@@ -695,7 +938,8 @@ class CareerRepository(
 
     suspend fun saveIncome(income: IncomeTransactionEntity): Long = safeDbWrite("saving income") {
         require(income.source.isNotBlank()) { "Income source is required." }
-        require(income.amount > 0.0) { "Income amount must be greater than zero." }
+        SaveValidators.requireFinitePositive(income.amount, "Income amount")
+        SaveValidators.requireValidEpochDay(income.dateEpochDay, "Income date")
         val now = System.currentTimeMillis()
         db.withTransaction {
             val oldIncome = if (income.id != 0L) incomeDao.getIncomeByIdOnce(income.id) else null
@@ -745,7 +989,8 @@ class CareerRepository(
 
     suspend fun saveExpense(expense: ExpenseTransactionEntity): Long = safeDbWrite("saving expense") {
         require(expense.description.isNotBlank()) { "Expense description is required." }
-        require(expense.amount > 0.0) { "Expense amount must be greater than zero." }
+        SaveValidators.requireFinitePositive(expense.amount, "Expense amount")
+        SaveValidators.requireValidEpochDay(expense.dateEpochDay, "Expense date")
         val sanitized = expense.copy(
             description = expense.description.trim(),
             notes = expense.notes.trim(),
@@ -777,6 +1022,10 @@ class CareerRepository(
             noteDao.updateNote(sanitized)
             sanitized.id
         }
+    }
+
+    suspend fun toggleNotePin(noteId: Long) = safeDbWrite("updating note pin") {
+        noteDao.togglePin(noteId, System.currentTimeMillis())
     }
 
     suspend fun deleteNote(noteId: Long) = safeDbWrite("deleting note") {
@@ -813,8 +1062,9 @@ class CareerRepository(
 
     suspend fun saveGoal(goal: CareerGoalEntity): Long = safeDbWrite("saving career goal") {
         require(goal.title.isNotBlank()) { "Goal title is required." }
-        require(goal.targetValue > 0.0) { "Target value must be greater than zero." }
-        require(goal.currentValue >= 0.0) { "Current progress cannot be negative." }
+        SaveValidators.requireFinitePositive(goal.targetValue, "Target value")
+        SaveValidators.requireFiniteNonNegative(goal.currentValue, "Current progress")
+        goal.deadlineEpochDay?.let { SaveValidators.requireValidEpochDay(it, "Target date") }
         val now = System.currentTimeMillis()
         val sanitized = goal.copy(
             title = goal.title.trim(),
@@ -834,7 +1084,17 @@ class CareerRepository(
         goalDao.deleteGoalById(goalId)
     }
 
-    suspend fun updateSettings(settings: AppSettingsEntity) = safeDbWrite("updating settings") {
+    suspend fun updateSettings(settings: AppSettingsEntity) = safeDbWrite("updating settings", triggerAutoBackup = false) {
+        val clean = settings.copy(id = 1)
+        prefs.updateSettings(clean)
+        settingsDao.upsertSettings(clean)
+    }
+
+    /**
+     * Used exclusively when the caller already holds [SaveCoordinator.writeMutex]
+     * (e.g., inside `restoreBackupStreaming`) to prevent non-reentrant Mutex deadlock.
+     */
+    internal suspend fun applySettingsWithoutWriteLock(settings: AppSettingsEntity) = withContext(Dispatchers.IO) {
         val clean = settings.copy(id = 1)
         prefs.updateSettings(clean)
         settingsDao.upsertSettings(clean)
@@ -874,7 +1134,8 @@ class CareerRepository(
     }
 
     suspend fun clearAllApplicationData(context: Context, draftManager: DraftManager? = null) =
-        safeDbWrite("clearing application data") {
+        safeDbWrite("clearing application data", triggerAutoBackup = false) {
+            autoBackupVault?.cancelScheduledAutoBackup()
             db.withTransaction {
                 revisionDao.deleteAllRevisions()
                 noteDao.deleteAllNotes()
@@ -1047,13 +1308,12 @@ class CareerRepository(
         }
 
         fun formatEpochMonthYear(epochDay: Long): String {
-            val date = LocalDate.ofEpochDay(epochDay)
+            val date = Formatters.safeLocalDate(epochDay)
             return Formatters.formatShortMonth(date.year, date.monthValue)
         }
 
         fun formatMillisDate(millis: Long): String {
-            val date = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
-            return Formatters.formatDate(date)
+            return Formatters.formatTimestamp(millis)
         }
     }
 }

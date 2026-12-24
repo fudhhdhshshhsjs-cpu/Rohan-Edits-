@@ -82,6 +82,12 @@ object DeadlineNotificationHelper {
             .setAutoCancel(true)
             .build()
 
-        NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+        try {
+            NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, notification)
+        } catch (se: SecurityException) {
+            CrashLogHelper.recordError(context, "NOTIFICATION", "Permission revoked before notify", se)
+        } catch (t: Throwable) {
+            CrashLogHelper.recordError(context, "NOTIFICATION", "Failed to post deadline notification", t)
+        }
     }
 }

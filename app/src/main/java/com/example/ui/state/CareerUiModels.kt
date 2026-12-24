@@ -210,17 +210,26 @@ data class GlobalSearchPagedState(
 
 data class ClientDetailState(
     val isLoading: Boolean = true,
+    val errorMessage: String? = null,
     val client: ClientEntity? = null,
+    val instructionsCharCount: Int = 0,
+    val notesCharCount: Int = 0,
     val totalProjects: Int = 0,
     val completedVideos: Int = 0,
     val totalEarningsReceived: Double = 0.0,
     val pendingPayments: Double = 0.0,
     val projects: List<ProjectWithClient> = emptyList(),
-    val payments: List<IncomeTransactionEntity> = emptyList()
+    val hasMoreProjects: Boolean = false,
+    val isLoadingMoreProjects: Boolean = false,
+    val payments: List<IncomeTransactionEntity> = emptyList(),
+    val totalPaymentsCount: Int = 0,
+    val hasMorePayments: Boolean = false,
+    val isLoadingMorePayments: Boolean = false
 )
 
 data class ProjectDetailState(
     val isLoading: Boolean = true,
+    val errorMessage: String? = null,
     val project: ProjectEntity? = null,
     val clientName: String? = null,
     val remainingAmount: Double = 0.0,

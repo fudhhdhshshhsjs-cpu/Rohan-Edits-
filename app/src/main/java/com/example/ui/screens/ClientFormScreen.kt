@@ -19,11 +19,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -67,6 +72,16 @@ fun ClientFormScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var draftLoaded by remember { mutableStateOf(false) }
     var restoredFromDraft by remember { mutableStateOf(false) }
+    var isSaving by remember { mutableStateOf(false) }
+    var didSaveSuccessfully by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(isSaving) {
+        if (isSaving) {
+            delay(1500L)
+            isSaving = false
+        }
+    }
 
     // Load full existing record (safe for >2MB instructions/notes) then hydrate draft if present
     LaunchedEffect(clientId) {
@@ -80,8 +95,8 @@ fun ClientFormScreen(
             firstProjectDate = loaded.firstProjectDateEpochDay
             instructions = loaded.instructions
             preferredStyle = loaded.preferredEditingStyle
-            perVideoPrice = loaded.perVideoPrice.takeIf { it > 0 }?.let {
-                if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()
+            perVideoPrice = loaded.perVideoPrice.takeIf { it.isFinite() && it > 0.0 }?.let {
+                if (it % 1.0 == 0.0 && it <= Long.MAX_VALUE / 2.0) it.toLong().toString() else it.toString()
             }.orEmpty()
             notes = loaded.additionalNotes
         }
@@ -112,7 +127,7 @@ fun ClientFormScreen(
         delay(500)
         val hasInput = name.isNotBlank() || instructions.isNotBlank() || notes.isNotBlank() ||
             preferredStyle.isNotBlank() || mobileNumber.isNotBlank() || perVideoPrice.isNotBlank()
-        if (hasInput) {
+        if (hasInput && !didSaveSuccessfully) {
             viewModel.saveClientDraft(
                 ClientFormDraft(
                     targetClientId = clientId,
@@ -128,6 +143,33 @@ fun ClientFormScreen(
                 )
             )
         }
+    }
+
+    val latestDraftProvider by rememberUpdatedState(
+        ClientFormDraft(
+            targetClientId = clientId,
+            name = name,
+            platform = platform.name,
+            clientType = clientType.name,
+            mobileNumber = mobileNumber,
+            firstProjectDateEpochDay = firstProjectDate,
+            instructions = instructions,
+            preferredEditingStyle = preferredStyle,
+            perVideoPrice = perVideoPrice,
+            additionalNotes = notes
+        )
+    )
+    DisposableEffect(lifecycleOwner, draftLoaded, didSaveSuccessfully) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && draftLoaded && !didSaveSuccessfully) {
+                val d = latestDraftProvider
+                val hasInput = d.name.isNotBlank() || d.instructions.isNotBlank() || d.additionalNotes.isNotBlank() ||
+                    d.preferredEditingStyle.isNotBlank() || d.mobileNumber.isNotBlank() || d.perVideoPrice.isNotBlank()
+                if (hasInput) viewModel.saveClientDraft(d)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     if (isLoadingExisting) {
@@ -304,15 +346,16 @@ fun ClientFormScreen(
         item(key = "save") {
             Spacer(modifier = Modifier.height(6.dp))
             Button(
+                enabled = !isSaving,
                 onClick = {
                     val trimmedName = name.trim()
                     if (trimmedName.isEmpty()) {
                         errorMessage = "Client name is required."
                         return@Button
                     }
-                    val parsedPrice = if (perVideoPrice.isBlank()) 0.0 else perVideoPrice.toDoubleOrNull()
-                    if (parsedPrice == null || parsedPrice < 0.0) {
-                        errorMessage = "Per video price cannot be negative or invalid."
+                    val parsedPrice = if (perVideoPrice.isBlank()) 0.0 else perVideoPrice.trim().toDoubleOrNull()
+                    if (parsedPrice == null || !parsedPrice.isFinite() || parsedPrice < 0.0) {
+                        errorMessage = "Per video price must be a valid finite non-negative number."
                         return@Button
                     }
                     val entity = ClientEntity(
@@ -328,7 +371,9 @@ fun ClientFormScreen(
                         additionalNotes = notes.trim(),
                         createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis()
                     )
+                    isSaving = true
                     viewModel.saveClient(entity) {
+                        didSaveSuccessfully = true
                         viewModel.clearClientDraft(clientId)
                         onSaved()
                     }
@@ -338,7 +383,13 @@ fun ClientFormScreen(
                     .heightIn(min = 52.dp)
                     .testTag("client_save_button")
             ) {
-                Text(if (existing == null) "Save Client" else "Update Client")
+                Text(
+                    when {
+                        isSaving -> "Saving…"
+                        existing == null -> "Save Client"
+                        else -> "Update Client"
+                    }
+                )
             }
         }
     }

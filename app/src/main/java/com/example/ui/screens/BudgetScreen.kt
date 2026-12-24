@@ -341,7 +341,7 @@ fun BudgetScreen(
             } else {
                 itemsIndexed(
                     items = budgetState.incomeItems,
-                    key = { _, tx -> tx.id },
+                    key = { _, tx -> "inc_${tx.id}" },
                     contentType = { _, _ -> "income_card" }
                 ) { index, tx ->
                     if (index >= budgetState.incomeItems.lastIndex - 5 && budgetState.incomeHasMore && !budgetState.isLoading) {
@@ -460,7 +460,7 @@ fun BudgetScreen(
             } else {
                 itemsIndexed(
                     items = budgetState.expenseItems,
-                    key = { _, ex -> ex.id },
+                    key = { _, ex -> "exp_${ex.id}" },
                     contentType = { _, _ -> "expense_card" }
                 ) { index, ex ->
                     if (index >= budgetState.expenseItems.lastIndex - 5 && budgetState.expenseHasMore && !budgetState.isLoading) {
@@ -675,14 +675,14 @@ private fun IncomeFormDialog(
     LaunchedEffect(selectedClientId) {
         val cid = selectedClientId
         if (cid != null && selectedClientLabel == "No Client") {
-            selectedClientLabel = viewModel.getClientFullSafe(cid)?.name ?: "Client #$cid"
+            selectedClientLabel = viewModel.getClientHeaderSafe(cid)?.name ?: "Client #$cid"
         }
     }
 
     LaunchedEffect(selectedProjectId) {
         val pid = selectedProjectId
         if (pid != null && selectedProjectLabel == "No Linked Project") {
-            selectedProjectLabel = viewModel.getProjectFullSafe(pid)?.title ?: "Project #$pid"
+            selectedProjectLabel = viewModel.getProjectHeaderSafe(pid)?.title ?: "Project #$pid"
         }
     }
 
@@ -788,17 +788,20 @@ private fun IncomeFormDialog(
             }
         },
         confirmButton = {
+            var isSaving by remember { mutableStateOf(false) }
             Button(
+                enabled = !isSaving,
                 onClick = {
                     if (source.isBlank()) {
                         error = "Income source is required."
                         return@Button
                     }
-                    val amt = amountText.toDoubleOrNull()
-                    if (amt == null || amt <= 0.0) {
-                        error = "Amount must be greater than zero."
+                    val amt = amountText.trim().toDoubleOrNull()
+                    if (amt == null || !amt.isFinite() || amt <= 0.0) {
+                        error = "Amount must be a valid finite number greater than zero."
                         return@Button
                     }
+                    isSaving = true
                     onSave(
                         IncomeTransactionEntity(
                             id = existing?.id ?: 0L,
@@ -816,7 +819,7 @@ private fun IncomeFormDialog(
                     )
                 },
                 modifier = Modifier.testTag("income_save_button")
-            ) { Text("Save") }
+            ) { Text(if (isSaving) "Saving…" else "Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -900,17 +903,20 @@ private fun ExpenseFormDialog(
             }
         },
         confirmButton = {
+            var isSaving by remember { mutableStateOf(false) }
             Button(
+                enabled = !isSaving,
                 onClick = {
                     if (description.isBlank()) {
                         error = "Description is required."
                         return@Button
                     }
-                    val amt = amountText.toDoubleOrNull()
-                    if (amt == null || amt <= 0.0) {
-                        error = "Amount must be greater than zero."
+                    val amt = amountText.trim().toDoubleOrNull()
+                    if (amt == null || !amt.isFinite() || amt <= 0.0) {
+                        error = "Amount must be a valid finite number greater than zero."
                         return@Button
                     }
+                    isSaving = true
                     onSave(
                         ExpenseTransactionEntity(
                             id = existing?.id ?: 0L,
@@ -924,7 +930,7 @@ private fun ExpenseFormDialog(
                     )
                 },
                 modifier = Modifier.testTag("expense_save_button")
-            ) { Text("Save") }
+            ) { Text(if (isSaving) "Saving…" else "Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

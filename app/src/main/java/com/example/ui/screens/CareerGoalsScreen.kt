@@ -194,8 +194,10 @@ fun CareerGoalsScreen(
                     GoalMetric.EDITING_DAYS -> uiState.home.totalEditingDays.toDouble()
                     GoalMetric.CUSTOM -> goal.currentValue
                 }
-                val target = goal.targetValue.coerceAtLeast(1.0)
-                val progress = (liveCurrentValue / target).toFloat().coerceIn(0f, 1f)
+                val target = if (goal.targetValue.isFinite() && goal.targetValue > 0.0) goal.targetValue else 1.0
+                val safeCurrent = if (liveCurrentValue.isFinite()) liveCurrentValue.coerceAtLeast(0.0) else 0.0
+                val rawProgress = (safeCurrent / target).toFloat()
+                val progress = if (rawProgress.isFinite()) rawProgress.coerceIn(0f, 1f) else 0f
 
                 StudioCard(
                     onClick = {
@@ -288,9 +290,11 @@ fun CareerGoalsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         val valueLabel = if (metric == GoalMetric.INCOME) {
-                            "${Formatters.formatCurrency(liveCurrentValue, currency)} / ${Formatters.formatCurrency(target, currency)}"
+                            "${Formatters.formatCurrency(safeCurrent, currency)} / ${Formatters.formatCurrency(target, currency)}"
                         } else {
-                            "${liveCurrentValue.toInt()} / ${target.toInt()}"
+                            val curDisplay = if (safeCurrent >= Long.MAX_VALUE / 2.0) safeCurrent.toString() else safeCurrent.toLong().toString()
+                            val tgtDisplay = if (target >= Long.MAX_VALUE / 2.0) target.toString() else target.toLong().toString()
+                            "$curDisplay / $tgtDisplay"
                         }
                         Text(
                             text = valueLabel,
@@ -360,21 +364,22 @@ private fun GoalFormDialog(
     var metric by remember { mutableStateOf(GoalMetric.fromName(existing?.targetMetric)) }
     var currentValText by remember {
         mutableStateOf(
-            existing?.currentValue?.let {
-                if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()
+            existing?.currentValue?.takeIf { it.isFinite() }?.let {
+                if (it % 1.0 == 0.0 && it >= Long.MIN_VALUE / 2.0 && it <= Long.MAX_VALUE / 2.0) it.toLong().toString() else it.toString()
             } ?: "0"
         )
     }
     var targetValText by remember {
         mutableStateOf(
-            existing?.targetValue?.let {
-                if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()
+            existing?.targetValue?.takeIf { it.isFinite() }?.let {
+                if (it % 1.0 == 0.0 && it >= Long.MIN_VALUE / 2.0 && it <= Long.MAX_VALUE / 2.0) it.toLong().toString() else it.toString()
             } ?: "10"
         )
     }
     var deadline by remember { mutableStateOf(existing?.deadlineEpochDay) }
     var status by remember { mutableStateOf(GoalStatus.fromName(existing?.status)) }
     var error by remember { mutableStateOf<String?>(null) }
+    var isSaving by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -443,17 +448,23 @@ private fun GoalFormDialog(
         },
         confirmButton = {
             Button(
+                enabled = !isSaving,
                 onClick = {
                     if (title.isBlank()) {
                         error = "Goal title is required."
                         return@Button
                     }
-                    val target = targetValText.toDoubleOrNull()
-                    if (target == null || target <= 0.0) {
-                        error = "Target value must be greater than zero."
+                    val target = targetValText.trim().toDoubleOrNull()
+                    if (target == null || !target.isFinite() || target <= 0.0) {
+                        error = "Target value must be a valid finite number greater than zero."
                         return@Button
                     }
-                    val current = currentValText.toDoubleOrNull() ?: 0.0
+                    val current = if (currentValText.isBlank()) 0.0 else currentValText.trim().toDoubleOrNull()
+                    if (current == null || !current.isFinite() || current < 0.0) {
+                        error = "Current progress must be a valid non-negative number."
+                        return@Button
+                    }
+                    isSaving = true
                     onSave(
                         CareerGoalEntity(
                             id = existing?.id ?: 0L,
@@ -469,7 +480,7 @@ private fun GoalFormDialog(
                     )
                 },
                 modifier = Modifier.testTag("goal_save_button")
-            ) { Text("Save") }
+            ) { Text(if (isSaving) "Saving…" else "Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

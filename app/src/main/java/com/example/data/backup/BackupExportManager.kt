@@ -1,7 +1,9 @@
 package com.example.data.backup
 
 import androidx.room.withTransaction
+import com.example.data.local.SaveValidators
 import com.example.data.local.entity.AppSettingsEntity
+import com.example.data.local.runSuspendSafe
 import com.example.data.local.entity.CalendarDayEntity
 import com.example.data.local.entity.CareerGoalEntity
 import com.example.data.local.entity.ClientEntity
@@ -92,14 +94,17 @@ class BackupExportManager {
 
     suspend fun writeBackupJsonStreaming(
         outputStream: OutputStream,
-        repository: CareerRepository
+        repository: CareerRepository,
+        compact: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val profile = repository.getEditorProfileFullSafe()
         val settings = repository.db.appSettingsDao().getSettingsOnce() ?: AppSettingsEntity()
 
         val bufferedSink = outputStream.sink().buffer()
         val writer = JsonWriter.of(bufferedSink)
-        writer.indent = "  "
+        if (!compact) {
+            writer.indent = "  "
+        }
 
         writer.beginObject()
         writer.name("schemaVersion").value(2L)
@@ -392,7 +397,8 @@ class BackupExportManager {
                                 val dto = clientAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid client entry in backup.")
                                 require(dto.name.isNotBlank()) { "Invalid client record found in backup." }
-                                require(dto.perVideoPrice >= 0.0) { "Negative per-video price for client ${dto.name}." }
+                                SaveValidators.requireFiniteNonNegative(dto.perVideoPrice, "Per-video price for client ${dto.name}")
+                                dto.firstProjectDateEpochDay?.let { SaveValidators.requireValidEpochDay(it, "First project date") }
                                 clientCount++
                             }
                             reader.endArray()
@@ -403,7 +409,11 @@ class BackupExportManager {
                                 val dto = projectAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid project entry in backup.")
                                 require(dto.title.isNotBlank()) { "Invalid project title in backup." }
-                                require(dto.projectAmount >= 0.0) { "Negative project amount in backup." }
+                                SaveValidators.requireFiniteNonNegative(dto.projectAmount, "Project amount")
+                                SaveValidators.requireFiniteNonNegative(dto.amountPaid, "Amount paid")
+                                SaveValidators.requireValidEpochDay(dto.projectDateEpochDay, "Project date")
+                                dto.deadlineEpochDay?.let { SaveValidators.requireValidEpochDay(it, "Project deadline") }
+                                SaveValidators.requireValidRating(dto.clientRating)
                                 projectCount++
                             }
                             reader.endArray()
@@ -411,8 +421,9 @@ class BackupExportManager {
                         "calendarDays" -> {
                             reader.beginArray()
                             while (reader.hasNext()) {
-                                calendarAdapter.fromJson(reader)
+                                val dto = calendarAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid calendar entry in backup.")
+                                SaveValidators.requireValidEpochDay(dto.dateEpochDay, "Calendar date")
                                 calendarCount++
                             }
                             reader.endArray()
@@ -422,7 +433,8 @@ class BackupExportManager {
                             while (reader.hasNext()) {
                                 val dto = incomeAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid income entry in backup.")
-                                require(dto.amount > 0.0) { "Invalid income amount in backup." }
+                                SaveValidators.requireFinitePositive(dto.amount, "Income amount")
+                                SaveValidators.requireValidEpochDay(dto.dateEpochDay, "Income date")
                                 incomeCount++
                             }
                             reader.endArray()
@@ -432,7 +444,8 @@ class BackupExportManager {
                             while (reader.hasNext()) {
                                 val dto = expenseAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid expense entry in backup.")
-                                require(dto.amount > 0.0) { "Invalid expense amount in backup." }
+                                SaveValidators.requireFinitePositive(dto.amount, "Expense amount")
+                                SaveValidators.requireValidEpochDay(dto.dateEpochDay, "Expense date")
                                 expenseCount++
                             }
                             reader.endArray()
@@ -453,6 +466,7 @@ class BackupExportManager {
                                 val dto = revisionAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid revision entry in backup.")
                                 require(dto.summary.isNotBlank()) { "Invalid revision summary in backup." }
+                                require(dto.versionNumber >= 1) { "Invalid revision version number in backup." }
                                 revisionCount++
                             }
                             reader.endArray()
@@ -463,7 +477,9 @@ class BackupExportManager {
                                 val dto = goalAdapter.fromJson(reader)
                                     ?: throw IllegalArgumentException("Invalid goal entry in backup.")
                                 require(dto.title.isNotBlank()) { "Invalid goal title in backup." }
-                                require(dto.targetValue > 0.0) { "Invalid goal target value in backup." }
+                                SaveValidators.requireFinitePositive(dto.targetValue, "Goal target value")
+                                SaveValidators.requireFiniteNonNegative(dto.currentValue, "Goal current value")
+                                dto.deadlineEpochDay?.let { SaveValidators.requireValidEpochDay(it, "Goal deadline") }
                                 goalCount++
                             }
                             reader.endArray()
@@ -472,7 +488,7 @@ class BackupExportManager {
                     }
                 }
                 reader.endObject()
-                require(schemaVersion >= 1) { "Unsupported backup schema version ($schemaVersion)." }
+                require(schemaVersion in 1..2) { "Unsupported backup schema version ($schemaVersion)." }
                 require(hasProfile) { "Backup file does not contain editorProfile." }
 
                 BackupFileInspection(
@@ -542,12 +558,13 @@ class BackupExportManager {
                 when (reader.nextName()) {
                     "schemaVersion" -> {
                         schemaVersion = reader.nextInt()
-                        require(schemaVersion >= 1) { "Unsupported backup schema version ($schemaVersion)." }
+                        require(schemaVersion in 1..2) { "Unsupported backup schema version ($schemaVersion)." }
                     }
                     "editorProfile" -> {
                         val dto = profileAdapter.fromJson(reader)
                             ?: throw IllegalArgumentException("Invalid editorProfile object in backup.")
                         require(dto.name.isNotBlank()) { "Invalid backup: editor name missing." }
+                        SaveValidators.requireValidEpochDay(dto.officialStartDateEpochDay, "Official start date")
                         hasProfile = true
                         if (mode == RestoreMode.REPLACE_ALL) {
                             editorDao.upsertProfile(
@@ -591,7 +608,8 @@ class BackupExportManager {
                             val dto = clientAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid client record in backup.")
                             require(dto.name.isNotBlank()) { "Invalid client record found in backup." }
-                            require(dto.perVideoPrice >= 0.0) { "Invalid negative price for client ${dto.name}." }
+                            SaveValidators.requireFiniteNonNegative(dto.perVideoPrice, "Per-video price for client ${dto.name}")
+                            dto.firstProjectDateEpochDay?.let { SaveValidators.requireValidEpochDay(it, "First project date") }
                             totalProcessed++
 
                             if (mode == RestoreMode.REPLACE_ALL) {
@@ -664,12 +682,16 @@ class BackupExportManager {
                             val dto = projectAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid project record in backup.")
                             require(dto.title.isNotBlank()) { "Invalid project title in backup." }
-                            require(dto.projectAmount >= 0.0) { "Invalid negative project amount in backup." }
+                            SaveValidators.requireFiniteNonNegative(dto.projectAmount, "Project amount")
+                            SaveValidators.requireFiniteNonNegative(dto.amountPaid, "Amount paid")
+                            SaveValidators.requireValidEpochDay(dto.projectDateEpochDay, "Project date")
+                            dto.deadlineEpochDay?.let { SaveValidators.requireValidEpochDay(it, "Project deadline") }
+                            SaveValidators.requireValidRating(dto.clientRating)
                             totalProcessed++
 
                             val resolvedClientId = dto.clientId?.let { origCid ->
                                 val mapped = clientRemap[origCid] ?: origCid
-                                if (mode == RestoreMode.REPLACE_ALL || clientDao.existsById(mapped)) mapped else null
+                                if (clientDao.existsById(mapped)) mapped else null
                             }
 
                             if (mode == RestoreMode.REPLACE_ALL) {
@@ -757,6 +779,7 @@ class BackupExportManager {
                         while (reader.hasNext()) {
                             val dto = calendarAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid calendar entry in backup.")
+                            SaveValidators.requireValidEpochDay(dto.dateEpochDay, "Calendar date")
                             totalProcessed++
                             if (mode == RestoreMode.MERGE_SKIP_DUPLICATES && calendarDao.getDayOnce(dto.dateEpochDay) != null) {
                                 skippedDuplicatesCount++
@@ -788,11 +811,18 @@ class BackupExportManager {
                         while (reader.hasNext()) {
                             val dto = incomeAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid income entry in backup.")
-                            require(dto.amount > 0.0) { "Invalid income amount in backup." }
+                            SaveValidators.requireFinitePositive(dto.amount, "Income amount")
+                            SaveValidators.requireValidEpochDay(dto.dateEpochDay, "Income date")
                             totalProcessed++
 
-                            val resolvedClientId = dto.clientId?.let { clientRemap[it] ?: it }
-                            val resolvedProjectId = dto.projectId?.let { projectRemap[it] ?: it }
+                            val resolvedClientId = dto.clientId?.let { origCid ->
+                                val mapped = clientRemap[origCid] ?: origCid
+                                if (clientDao.existsById(mapped)) mapped else null
+                            }
+                            val resolvedProjectId = dto.projectId?.let { origPid ->
+                                val mapped = projectRemap[origPid] ?: origPid
+                                if (projectDao.existsById(mapped)) mapped else null
+                            }
 
                             if (mode == RestoreMode.MERGE_SKIP_DUPLICATES) {
                                 val dup = incomeDao.findIncomeIdByNaturalKey(
@@ -857,7 +887,8 @@ class BackupExportManager {
                         while (reader.hasNext()) {
                             val dto = expenseAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid expense entry in backup.")
-                            require(dto.amount > 0.0) { "Invalid expense amount in backup." }
+                            SaveValidators.requireFinitePositive(dto.amount, "Expense amount")
+                            SaveValidators.requireValidEpochDay(dto.dateEpochDay, "Expense date")
                             totalProcessed++
 
                             if (mode == RestoreMode.MERGE_SKIP_DUPLICATES) {
@@ -918,8 +949,14 @@ class BackupExportManager {
                             require(dto.title.isNotBlank()) { "Invalid note title in backup." }
                             totalProcessed++
 
-                            val resolvedClientId = dto.clientId?.let { clientRemap[it] ?: it }
-                            val resolvedProjectId = dto.projectId?.let { projectRemap[it] ?: it }
+                            val resolvedClientId = dto.clientId?.let { origCid ->
+                                val mapped = clientRemap[origCid] ?: origCid
+                                if (clientDao.existsById(mapped)) mapped else null
+                            }
+                            val resolvedProjectId = dto.projectId?.let { origPid ->
+                                val mapped = projectRemap[origPid] ?: origPid
+                                if (projectDao.existsById(mapped)) mapped else null
+                            }
 
                             if (mode == RestoreMode.MERGE_SKIP_DUPLICATES) {
                                 val dup = noteDao.findNoteIdByNaturalKey(dto.title, dto.createdAtMillis)
@@ -976,6 +1013,7 @@ class BackupExportManager {
                             val dto = revisionAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid revision entry in backup.")
                             require(dto.summary.isNotBlank()) { "Invalid revision summary in backup." }
+                            require(dto.versionNumber >= 1) { "Invalid revision version number in backup." }
                             totalProcessed++
 
                             val resolvedProjectId = projectRemap[dto.projectId] ?: dto.projectId
@@ -1038,7 +1076,9 @@ class BackupExportManager {
                             val dto = goalAdapter.fromJson(reader)
                                 ?: throw IllegalArgumentException("Invalid career goal entry in backup.")
                             require(dto.title.isNotBlank()) { "Invalid goal title in backup." }
-                            require(dto.targetValue > 0.0) { "Invalid goal target value in backup." }
+                            SaveValidators.requireFinitePositive(dto.targetValue, "Goal target value")
+                            SaveValidators.requireFiniteNonNegative(dto.currentValue, "Goal current value")
+                            dto.deadlineEpochDay?.let { SaveValidators.requireValidEpochDay(it, "Goal deadline") }
                             totalProcessed++
 
                             if (mode == RestoreMode.MERGE_SKIP_DUPLICATES) {
@@ -1101,8 +1141,9 @@ class BackupExportManager {
             projectDao.recalculateAllProjectPaymentsBulk(System.currentTimeMillis())
         }
 
-        if (mode == RestoreMode.REPLACE_ALL && restoredSettings != null) {
-            repository.updateSettings(restoredSettings!!)
+        val settingsToApply = restoredSettings
+        if (mode == RestoreMode.REPLACE_ALL && settingsToApply != null) {
+            runSuspendSafe { repository.applySettingsWithoutWriteLock(settingsToApply) }
         }
 
         RestoreSummary(
@@ -1140,7 +1181,7 @@ class BackupExportManager {
                                 ClientType.fromName(c.clientType).label,
                                 c.mobileNumber,
                                 firstDate,
-                                c.perVideoPrice.toString(),
+                                SaveValidators.safeFiniteDouble(c.perVideoPrice).toString(),
                                 c.preferredEditingStyle,
                                 c.instructions,
                                 c.additionalNotes
@@ -1159,10 +1200,12 @@ class BackupExportManager {
                     val chunk = repository.db.projectDao().getProjectExportChunkAfterId(lastId, STREAM_CHUNK_SIZE)
                     if (chunk.isEmpty()) break
                     for (p in chunk) {
+                        val safeAmt = SaveValidators.safeFiniteDouble(p.projectAmount)
+                        val safePaid = SaveValidators.safeFiniteDouble(p.amountPaid)
                         val pending = if (ProjectStatus.fromName(p.projectStatus) == ProjectStatus.CANCELLED) {
                             0.0
                         } else {
-                            (p.projectAmount - p.amountPaid).coerceAtLeast(0.0)
+                            (safeAmt - safePaid).coerceAtLeast(0.0)
                         }
                         val deadlineStr = p.deadlineEpochDay?.let { Formatters.formatDate(it, dateFormat) } ?: ""
                         writer.write(
@@ -1176,8 +1219,8 @@ class BackupExportManager {
                                 p.videoDuration,
                                 Formatters.formatDate(p.projectDateEpochDay, dateFormat),
                                 deadlineStr,
-                                p.projectAmount.toString(),
-                                p.amountPaid.toString(),
+                                safeAmt.toString(),
+                                safePaid.toString(),
                                 pending.toString(),
                                 PaymentStatus.fromName(p.paymentStatus).label,
                                 ProjectStatus.fromName(p.projectStatus).label,
@@ -1226,7 +1269,7 @@ class BackupExportManager {
                                 tx.source,
                                 tx.clientName,
                                 tx.projectTitle,
-                                tx.amount.toString(),
+                                SaveValidators.safeFiniteDouble(tx.amount).toString(),
                                 PaymentMethod.fromName(tx.paymentMethod).label,
                                 tx.notes
                             )
@@ -1250,7 +1293,7 @@ class BackupExportManager {
                                 Formatters.formatDate(ex.dateEpochDay, dateFormat),
                                 ExpenseCategory.fromName(ex.category).label,
                                 ex.description,
-                                ex.amount.toString(),
+                                SaveValidators.safeFiniteDouble(ex.amount).toString(),
                                 ex.notes
                             )
                         )
@@ -1262,10 +1305,10 @@ class BackupExportManager {
 
             ExportTarget.FINANCIAL_SUMMARY -> {
                 val profile = repository.getEditorProfileFullSafe()
-                val startDate = LocalDate.ofEpochDay(profile.officialStartDateEpochDay)
+                val startDate = Formatters.safeLocalDate(profile.officialStartDateEpochDay, today)
                 val metrics = repository.observeHomeMetrics(today, startDate).first()
                 val counts = repository.db.dashboardAggregateDao().getStorageRecordCounts()
-                val netBalance = metrics.totalEarnings - metrics.totalExpenses
+                val netBalance = SaveValidators.safeFiniteDouble(metrics.totalEarnings - metrics.totalExpenses)
 
                 writer.write("Metric,Amount (INR)\n")
                 writer.write(csvRow("Total Recorded Income", metrics.totalEarnings.toString())); writer.newLine()

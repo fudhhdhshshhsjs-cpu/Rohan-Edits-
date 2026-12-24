@@ -46,6 +46,23 @@ data class ClientSummaryRow(
     val lastActivityMillis: Long
 )
 
+data class ClientDetailPreviewRow(
+    val id: Long,
+    val name: String,
+    val platform: String,
+    val clientType: String,
+    val mobileNumber: String,
+    val firstProjectDateEpochDay: Long?,
+    val instructionsPreview: String,
+    val instructionsLength: Int,
+    val preferredEditingStyle: String,
+    val perVideoPrice: Double,
+    val additionalNotesPreview: String,
+    val additionalNotesLength: Int,
+    val createdAtMillis: Long,
+    val updatedAtMillis: Long
+)
+
 data class ProjectSummaryRow(
     val id: Long,
     val clientId: Long?,

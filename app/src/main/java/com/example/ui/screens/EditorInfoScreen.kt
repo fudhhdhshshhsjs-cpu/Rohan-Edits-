@@ -28,11 +28,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,8 +69,9 @@ fun EditorInfoScreen(
 ) {
     val profile = uiState.editorProfile
     val dateFormat = DateFormatOption.fromName(uiState.settings.dateFormat)
-    val startDate = LocalDate.ofEpochDay(profile.officialStartDateEpochDay)
+    val startDate = Formatters.safeLocalDate(profile.officialStartDateEpochDay, uiState.today)
     val experience = Formatters.calculateExperience(startDate, uiState.today)
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var name by remember(profile.id) { mutableStateOf(profile.name) }
     var brandName by remember(profile.id) { mutableStateOf(profile.brandName) }
@@ -82,12 +88,38 @@ fun EditorInfoScreen(
     var personalNotes by remember(profile.id) { mutableStateOf(profile.personalNotes) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var autoSavedVisible by remember { mutableStateOf(false) }
+    var lastObservedUpdatedAt by remember(profile.id) { mutableStateOf(profile.updatedAtMillis) }
+    var hasLocalUnsavedEdits by remember(profile.id) { mutableStateOf(false) }
 
     // Keep local fields synced if backup restore replaces profile from outside
-    LaunchedEffect(profile) {
-        if (profile.name != name && name == "Rohan" && profile.name != "Rohan") name = profile.name
-        if (profile.brandName != brandName && brandName == "Rohan Edits" && profile.brandName != "Rohan Edits") brandName = profile.brandName
+    LaunchedEffect(profile.updatedAtMillis) {
+        if (profile.updatedAtMillis != lastObservedUpdatedAt && !hasLocalUnsavedEdits) {
+            name = profile.name
+            brandName = profile.brandName
+            profession = profile.profession
+            officialStartEpoch = profile.officialStartDateEpochDay
+            professionalExp = profile.professionalExperience
+            skills = profile.skills
+            editingSoftware = profile.editingSoftware
+            specializations = profile.specializations
+            portfolioLink = profile.portfolioLink
+            personalNotes = profile.personalNotes
+        }
+        lastObservedUpdatedAt = profile.updatedAtMillis
     }
+
+    val currentCandidate = profile.copy(
+        name = name.trim(),
+        brandName = brandName.trim(),
+        profession = profession.trim(),
+        officialStartDateEpochDay = officialStartEpoch,
+        professionalExperience = professionalExp.trim(),
+        skills = skills.trim(),
+        editingSoftware = editingSoftware.trim(),
+        specializations = specializations.trim(),
+        portfolioLink = portfolioLink.trim(),
+        personalNotes = personalNotes.trim()
+    )
 
     // Automatic debounced persistence so large profile notes never get lost on navigation or closure
     LaunchedEffect(
@@ -102,24 +134,30 @@ fun EditorInfoScreen(
         portfolioLink,
         personalNotes
     ) {
-        val candidate = profile.copy(
-            name = name.trim(),
-            brandName = brandName.trim(),
-            profession = profession.trim(),
-            officialStartDateEpochDay = officialStartEpoch,
-            professionalExperience = professionalExp.trim(),
-            skills = skills.trim(),
-            editingSoftware = editingSoftware.trim(),
-            specializations = specializations.trim(),
-            portfolioLink = portfolioLink.trim(),
-            personalNotes = personalNotes.trim()
-        )
-        if (candidate != profile && candidate.name.isNotBlank() && candidate.brandName.isNotBlank()) {
+        if (currentCandidate != profile && currentCandidate.name.isNotBlank() && currentCandidate.brandName.isNotBlank()) {
+            hasLocalUnsavedEdits = true
             delay(800L)
-            viewModel.autoSaveEditorProfile(candidate) {
+            viewModel.autoSaveEditorProfile(currentCandidate) {
+                hasLocalUnsavedEdits = false
                 autoSavedVisible = true
             }
         }
+    }
+
+    val latestCandidateState by rememberUpdatedState(currentCandidate)
+    val latestProfileState by rememberUpdatedState(profile)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                val cand = latestCandidateState
+                val base = latestProfileState
+                if (cand != base && cand.name.isNotBlank() && cand.brandName.isNotBlank()) {
+                    viewModel.autoSaveEditorProfile(cand)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LazyColumn(

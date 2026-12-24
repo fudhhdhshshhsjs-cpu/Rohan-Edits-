@@ -19,11 +19,16 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -80,6 +85,16 @@ fun ProjectFormScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var draftLoaded by remember { mutableStateOf(false) }
     var restoredFromDraft by remember { mutableStateOf(false) }
+    var isSaving by remember { mutableStateOf(false) }
+    var didSaveSuccessfully by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(isSaving) {
+        if (isSaving) {
+            delay(1500L)
+            isSaving = false
+        }
+    }
 
     LaunchedEffect(projectId) {
         val loaded = projectId?.let { viewModel.getProjectFullSafe(it) }
@@ -93,8 +108,8 @@ fun ProjectFormScreen(
             duration = loaded.videoDuration
             projectDate = loaded.projectDateEpochDay
             deadline = loaded.deadlineEpochDay
-            amountText = loaded.projectAmount.takeIf { it > 0 }?.let {
-                if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()
+            amountText = loaded.projectAmount.takeIf { it.isFinite() && it > 0.0 }?.let {
+                if (it % 1.0 == 0.0 && it <= Long.MAX_VALUE / 2.0) it.toLong().toString() else it.toString()
             }.orEmpty()
             projectStatus = ProjectStatus.fromName(loaded.projectStatus)
             ratingText = loaded.clientRating?.toString().orEmpty()
@@ -128,10 +143,10 @@ fun ProjectFormScreen(
         selectedClientLabel = if (cid == null) {
             null
         } else {
-            val client = viewModel.getClientFullSafe(cid)
-            if (client != null && existing == null && amountText.isBlank() && client.perVideoPrice > 0) {
-                amountText = if (client.perVideoPrice % 1.0 == 0.0) {
-                    client.perVideoPrice.toInt().toString()
+            val client = viewModel.getClientHeaderSafe(cid)
+            if (client != null && existing == null && amountText.isBlank() && client.perVideoPrice.isFinite() && client.perVideoPrice > 0.0) {
+                amountText = if (client.perVideoPrice % 1.0 == 0.0 && client.perVideoPrice <= Long.MAX_VALUE / 2.0) {
+                    client.perVideoPrice.toLong().toString()
                 } else {
                     client.perVideoPrice.toString()
                 }
@@ -148,7 +163,7 @@ fun ProjectFormScreen(
         delay(500)
         val hasInput = title.isNotBlank() || feedback.isNotBlank() || notes.isNotBlank() ||
             amountText.isNotBlank() || duration.isNotBlank()
-        if (hasInput) {
+        if (hasInput && !didSaveSuccessfully) {
             viewModel.saveProjectDraft(
                 ProjectFormDraft(
                     targetProjectId = projectId,
@@ -168,6 +183,37 @@ fun ProjectFormScreen(
                 )
             )
         }
+    }
+
+    val latestProjectDraft by rememberUpdatedState(
+        ProjectFormDraft(
+            targetProjectId = projectId,
+            category = category.name,
+            clientId = selectedClientId,
+            title = title,
+            projectType = projectType.name,
+            priority = priority.name,
+            duration = duration,
+            projectDateEpochDay = projectDate,
+            deadlineEpochDay = deadline,
+            amount = amountText,
+            projectStatus = projectStatus.name,
+            rating = ratingText,
+            feedback = feedback,
+            notes = notes
+        )
+    )
+    DisposableEffect(lifecycleOwner, draftLoaded, didSaveSuccessfully) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && draftLoaded && !didSaveSuccessfully) {
+                val d = latestProjectDraft
+                val hasInput = d.title.isNotBlank() || d.feedback.isNotBlank() || d.notes.isNotBlank() ||
+                    d.amount.isNotBlank() || d.duration.isNotBlank()
+                if (hasInput) viewModel.saveProjectDraft(d)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     if (isLoadingExisting) {
@@ -439,6 +485,7 @@ fun ProjectFormScreen(
         item(key = "save") {
             Spacer(modifier = Modifier.height(6.dp))
             Button(
+                enabled = !isSaving,
                 onClick = {
                     val trimmedTitle = title.trim()
                     if (trimmedTitle.isEmpty()) {
@@ -449,16 +496,16 @@ fun ProjectFormScreen(
                         errorMessage = "Please select an existing client for a commissioned Client Video."
                         return@Button
                     }
-                    val parsedAmount = if (amountText.isBlank()) 0.0 else amountText.toDoubleOrNull()
-                    if (parsedAmount == null || parsedAmount < 0.0) {
-                        errorMessage = "Project amount cannot be negative or invalid."
+                    val parsedAmount = if (amountText.isBlank()) 0.0 else amountText.trim().toDoubleOrNull()
+                    if (parsedAmount == null || !parsedAmount.isFinite() || parsedAmount < 0.0) {
+                        errorMessage = "Project amount must be a valid finite non-negative number."
                         return@Button
                     }
                     if (deadline != null && deadline!! < projectDate) {
                         errorMessage = "Deadline cannot be earlier than the project date."
                         return@Button
                     }
-                    val parsedRating = if (ratingText.isBlank()) null else ratingText.toIntOrNull()
+                    val parsedRating = if (ratingText.isBlank()) null else ratingText.trim().toIntOrNull()
                     if (ratingText.isNotBlank() && (parsedRating == null || parsedRating !in 1..10)) {
                         errorMessage = "Rating must be a number between 1 and 10."
                         return@Button
@@ -483,7 +530,9 @@ fun ProjectFormScreen(
                         additionalNotes = notes.trim(),
                         createdAtMillis = existing?.createdAtMillis ?: System.currentTimeMillis()
                     )
+                    isSaving = true
                     viewModel.saveProject(entity) {
+                        didSaveSuccessfully = true
                         viewModel.clearProjectDraft(projectId)
                         onSaved()
                     }
@@ -493,7 +542,13 @@ fun ProjectFormScreen(
                     .heightIn(min = 52.dp)
                     .testTag("project_save_button")
             ) {
-                Text(if (existing == null) "Save Project" else "Update Project")
+                Text(
+                    when {
+                        isSaving -> "Saving…"
+                        existing == null -> "Save Project"
+                        else -> "Update Project"
+                    }
+                )
             }
         }
     }

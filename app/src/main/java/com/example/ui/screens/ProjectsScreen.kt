@@ -100,7 +100,7 @@ fun ProjectsScreen(
 
     LaunchedEffect(projectsState.clientId) {
         selectedClientName = projectsState.clientId?.let { cid ->
-            viewModel.getClientFullSafe(cid)?.name
+            viewModel.getClientHeaderSafe(cid)?.name
         }
     }
 

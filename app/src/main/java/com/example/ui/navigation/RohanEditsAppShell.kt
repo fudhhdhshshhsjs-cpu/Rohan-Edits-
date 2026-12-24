@@ -53,13 +53,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -69,7 +69,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.data.local.SaveStatus
 import com.example.data.model.ThemeMode
+import kotlinx.coroutines.delay
 import com.example.ui.screens.AboutAppScreen
 import com.example.ui.screens.AnalyticsScreen
 import com.example.ui.screens.AppSettingsScreen
@@ -148,11 +150,20 @@ private val topLevelTabs = listOf(
 fun RohanEditsAppShell(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val storageError by viewModel.storageError.collectAsStateWithLifecycle()
+    val saveStatus by viewModel.saveStatus.collectAsStateWithLifecycle()
+    val dbHealthIssue by viewModel.dbHealthIssue.collectAsStateWithLifecycle()
     val themeMode = ThemeMode.fromName(uiState.settings.themeMode)
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(saveStatus) {
+        if (saveStatus is SaveStatus.Saved) {
+            delay(2200L)
+            viewModel.clearSaveStatus()
+        }
+    }
 
     // Shared cross-tab intents for Clients/Projects hub & Budget quick actions
     var showProjectsInHub by remember { mutableStateOf(false) }
@@ -282,6 +293,96 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                         thickness = 1.dp,
                         color = MaterialTheme.colorScheme.outlineVariant
                     )
+                    if (!dbHealthIssue.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("db_health_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = dbHealthIssue!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { navController.navigate(Routes.BACKUP_RESTORE) }) {
+                                    Text("Recover")
+                                }
+                                TextButton(onClick = { viewModel.dismissDbHealthIssue() }) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+                    when (val status = saveStatus) {
+                        is SaveStatus.Saving -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("save_status_banner")
+                            ) {
+                                Text(
+                                    text = "Saving ${status.label}…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        is SaveStatus.Saved -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("save_status_banner")
+                            ) {
+                                Text(
+                                    text = "All changes saved safely",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        is SaveStatus.Failed -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("save_status_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Save failed (${status.label}): ${status.message}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = { viewModel.clearSaveStatus() }) {
+                                        Text("OK")
+                                    }
+                                }
+                            }
+                        }
+                        SaveStatus.Idle -> Unit
+                    }
                     if (!storageError.isNullOrBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer,

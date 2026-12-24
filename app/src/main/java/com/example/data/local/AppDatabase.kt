@@ -235,7 +235,7 @@ abstract class AppDatabase : RoomDatabase() {
                 super.onOpen(db)
                 runCatching {
                     db.execSQL("PRAGMA foreign_keys = ON")
-                    db.execSQL("PRAGMA busy_timeout = 5000")
+                    db.execSQL("PRAGMA busy_timeout = 10000")
                     db.execSQL("PRAGMA temp_store = MEMORY")
                     db.query("PRAGMA synchronous = NORMAL").use { it.moveToFirst() }
                 }

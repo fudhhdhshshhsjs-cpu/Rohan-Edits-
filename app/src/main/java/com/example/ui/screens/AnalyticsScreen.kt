@@ -70,10 +70,23 @@ fun AnalyticsScreen(
     var selectedFinancialIndex by remember { mutableIntStateOf(-1) }
     var videoCategoryFilter by remember { mutableStateOf<VideoCategory?>(null) }
 
-    val financialSeries = remember(earningsMode, uiState) {
+    val financialSeries = remember(
+        earningsMode,
+        uiState.home.totalEarnings,
+        uiState.home.totalExpenses,
+        uiState.monthlyFinancialSeries,
+        uiState.yearlyFinancialSeries
+    ) {
         viewModel.computeFinancialSeries(earningsMode, uiState)
     }
-    val videoOutputSeries = remember(videoCategoryFilter, uiState) {
+    val videoOutputSeries = remember(
+        videoCategoryFilter,
+        uiState.monthlyVideoSeriesAll,
+        uiState.monthlyVideoSeriesClient,
+        uiState.monthlyVideoSeriesPersonal,
+        uiState.monthlyVideoSeriesPortfolio,
+        uiState.monthlyVideoSeriesPractice
+    ) {
         viewModel.computeVideoOutputSeries(videoCategoryFilter, uiState)
     }
     val avgVideosPerMonth = remember(uiState.home.totalVideosCompleted, uiState.today, uiState.home.officialStartDate) {
@@ -399,7 +412,7 @@ private fun InteractiveFinancialBarChart(
     onSelect: (Int) -> Unit
 ) {
     if (points.isEmpty()) return
-    val maxVal = max(1.0, points.maxOf { max(it.income, it.expense) })
+    val maxVal = max(1.0, points.maxOf { max(it.income.takeIf(Double::isFinite) ?: 0.0, it.expense.takeIf(Double::isFinite) ?: 0.0) })
     val gridColor = MaterialTheme.colorScheme.outlineVariant
 
     Column {
@@ -417,10 +430,15 @@ private fun InteractiveFinancialBarChart(
             drawLine(gridColor, Offset(0f, size.height - 1f), Offset(size.width, size.height - 1f), strokeWidth = 1.dp.toPx())
             drawLine(gridColor.copy(alpha = 0.5f), Offset(0f, size.height * 0.5f), Offset(size.width, size.height * 0.5f), strokeWidth = 1.dp.toPx())
 
+            val maxBarH = (size.height - 12.dp.toPx()).coerceAtLeast(1f)
             points.forEachIndexed { index, point ->
                 val centerX = groupWidth * index + groupWidth / 2f
-                val incHeight = ((point.income / maxVal) * (size.height - 12.dp.toPx())).toFloat().coerceAtLeast(if (point.income > 0) 6f else 0f)
-                val expHeight = ((point.expense / maxVal) * (size.height - 12.dp.toPx())).toFloat().coerceAtLeast(if (point.expense > 0) 6f else 0f)
+                val safeInc = if (point.income.isFinite()) point.income.coerceAtLeast(0.0) else 0.0
+                val safeExp = if (point.expense.isFinite()) point.expense.coerceAtLeast(0.0) else 0.0
+                val rawIncH = ((safeInc / maxVal) * maxBarH).toFloat()
+                val rawExpH = ((safeExp / maxVal) * maxBarH).toFloat()
+                val incHeight = if (rawIncH.isFinite()) rawIncH.coerceIn(if (safeInc > 0) 6f else 0f, maxBarH) else 0f
+                val expHeight = if (rawExpH.isFinite()) rawExpH.coerceIn(if (safeExp > 0) 6f else 0f, maxBarH) else 0f
 
                 val incAlpha = if (selectedIndex == -1 || selectedIndex == index) 1f else 0.45f
                 if (incHeight > 0f) {

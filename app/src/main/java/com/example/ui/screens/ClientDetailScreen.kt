@@ -37,25 +37,31 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.example.data.model.ClientType
 import com.example.data.model.DateFormatOption
 import com.example.data.model.PaymentMethod
 import com.example.data.model.PaymentStatus
 import com.example.data.model.PlatformType
 import com.example.data.model.ProjectStatus
+import kotlinx.coroutines.launch
 import com.example.ui.components.DatePickerField
 import com.example.ui.components.DropdownSelectorField
 import com.example.ui.components.EmptyStateCard
@@ -88,8 +94,26 @@ fun ClientDetailScreen(
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var refreshTrigger by remember { mutableIntStateOf(0) }
+    var refreshTrigger by remember(clientId) { mutableIntStateOf(0) }
     var detailState by remember(clientId) { mutableStateOf(ClientDetailState(isLoading = true)) }
+    val coroutineScope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, clientId) {
+        var pausedOnce = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> pausedOnce = true
+                Lifecycle.Event.ON_RESUME -> if (pausedOnce) {
+                    pausedOnce = false
+                    refreshTrigger++
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(
         clientId,
@@ -101,7 +125,7 @@ fun ClientDetailScreen(
         detailState = viewModel.loadClientDetail(clientId)
     }
 
-    if (detailState.isLoading) {
+    if (detailState.isLoading && detailState.client == null) {
         Box(
             modifier = modifier
                 .fillMaxSize()
@@ -113,12 +137,52 @@ fun ClientDetailScreen(
         return
     }
 
+    if (detailState.errorMessage != null && detailState.client == null) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(16.dp)
+                .testTag("client_detail_error_state"),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "Unable to load client details.",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = detailState.errorMessage!!,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onNavigateBack) {
+                    Text("Back")
+                }
+                Button(
+                    onClick = {
+                        detailState = detailState.copy(isLoading = true, errorMessage = null)
+                        refreshTrigger++
+                    },
+                    modifier = Modifier.testTag("client_detail_retry_button")
+                ) {
+                    Text("Retry")
+                }
+            }
+        }
+        return
+    }
+
     val client = detailState.client
     if (client == null) {
         Column(
             modifier = modifier
                 .fillMaxSize()
-                .padding(16.dp),
+                .padding(16.dp)
+                .testTag("client_detail_not_found"),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -145,7 +209,7 @@ fun ClientDetailScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Header Card
-        item {
+        item(key = "client_header") {
             StudioCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -222,7 +286,7 @@ fun ClientDetailScreen(
         }
 
         // Stats Grid
-        item {
+        item(key = "client_stats") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -261,7 +325,7 @@ fun ClientDetailScreen(
         }
 
         // Action Buttons
-        item {
+        item(key = "client_actions") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -292,7 +356,7 @@ fun ClientDetailScreen(
         }
 
         // Client Information
-        item(key = "client_info", contentType = "info") {
+        item(key = "client_info") {
             StudioCard {
                 Text("Client Details", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(10.dp))
@@ -302,13 +366,21 @@ fun ClientDetailScreen(
                     client.firstProjectDateEpochDay?.let { Formatters.formatDate(it, dateFormat) } ?: "Not set"
                 )
                 ExpandableInfoRow("Editing Style", client.preferredEditingStyle.ifBlank { "Not specified" })
-                ExpandableInfoRow("Instructions", client.instructions.ifBlank { "None" })
-                ExpandableInfoRow("Notes", client.additionalNotes.ifBlank { "None" })
+                ExpandableInfoRow(
+                    label = "Instructions",
+                    value = client.instructions.ifBlank { "None" },
+                    storedCharCount = if (client.instructions.isBlank()) 4 else detailState.instructionsCharCount
+                )
+                ExpandableInfoRow(
+                    label = "Notes",
+                    value = client.additionalNotes.ifBlank { "None" },
+                    storedCharCount = if (client.additionalNotes.isBlank()) 4 else detailState.notesCharCount
+                )
             }
         }
 
         // Project History
-        item {
+        item(key = "projects_header") {
             SectionHeader(
                 title = "Project History (${detailState.totalProjects})",
                 actionLabel = if (detailState.totalProjects > 0) "View All" else null,
@@ -317,7 +389,7 @@ fun ClientDetailScreen(
         }
 
         if (clientProjects.isEmpty()) {
-            item {
+            item(key = "projects_empty") {
                 EmptyStateCard(
                     icon = Icons.Default.FolderCopy,
                     title = "No projects for ${client.name}",
@@ -325,7 +397,7 @@ fun ClientDetailScreen(
                 )
             }
         } else {
-            items(clientProjects, key = { it.project.id }, contentType = { "project" }) { item ->
+            items(clientProjects, key = { "proj_${it.project.id}" }) { item ->
                 val p = item.project
                 StudioCard(onClick = { onOpenProject(p.id) }) {
                     Row(
@@ -367,14 +439,43 @@ fun ClientDetailScreen(
                     }
                 }
             }
+            if (detailState.hasMoreProjects) {
+                item(key = "projects_load_more") {
+                    OutlinedButton(
+                        onClick = {
+                            if (!detailState.isLoadingMoreProjects) {
+                                val requestState = detailState
+                                detailState = detailState.copy(isLoadingMoreProjects = true)
+                                coroutineScope.launch {
+                                    detailState = viewModel.loadMoreClientProjects(requestState)
+                                }
+                            }
+                        },
+                        enabled = !detailState.isLoadingMoreProjects,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("client_projects_load_more")
+                    ) {
+                        val remaining = (detailState.totalProjects - clientProjects.size).coerceAtLeast(0)
+                        Text(
+                            if (detailState.isLoadingMoreProjects) {
+                                "Loading projects..."
+                            } else {
+                                "Load More Projects ($remaining remaining)"
+                            }
+                        )
+                    }
+                }
+            }
         }
 
         // Recent Payments
-        item(key = "payments_header", contentType = "header") {
-            SectionHeader(title = "Recent Payments (${clientPayments.size})")
+        item(key = "payments_header") {
+            SectionHeader(title = "Recent Payments (${detailState.totalPaymentsCount})")
         }
         if (clientPayments.isEmpty()) {
-            item(key = "payments_empty", contentType = "empty") {
+            item(key = "payments_empty") {
                 StudioCard {
                     Text(
                         text = "No payments recorded for this client yet.",
@@ -384,7 +485,7 @@ fun ClientDetailScreen(
                 }
             }
         } else {
-            items(clientPayments, key = { it.id }, contentType = { "payment" }) { tx ->
+            items(clientPayments, key = { "pay_${it.id}" }) { tx ->
                 StudioCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -414,6 +515,35 @@ fun ClientDetailScreen(
                                 fontFeatureSettings = "tnum"
                             ),
                             color = StatusGreen
+                        )
+                    }
+                }
+            }
+            if (detailState.hasMorePayments) {
+                item(key = "payments_load_more") {
+                    OutlinedButton(
+                        onClick = {
+                            if (!detailState.isLoadingMorePayments) {
+                                val requestState = detailState
+                                detailState = detailState.copy(isLoadingMorePayments = true)
+                                coroutineScope.launch {
+                                    detailState = viewModel.loadMoreClientPayments(requestState)
+                                }
+                            }
+                        },
+                        enabled = !detailState.isLoadingMorePayments,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("client_payments_load_more")
+                    ) {
+                        val remaining = (detailState.totalPaymentsCount - clientPayments.size).coerceAtLeast(0)
+                        Text(
+                            if (detailState.isLoadingMorePayments) {
+                                "Loading payments..."
+                            } else {
+                                "Load More Payments ($remaining remaining)"
+                            }
                         )
                     }
                 }
@@ -562,13 +692,16 @@ fun ClientDetailScreen(
                 }
             },
             confirmButton = {
+                var isSaving by remember { mutableStateOf(false) }
                 Button(
+                    enabled = !isSaving,
                     onClick = {
-                        val amt = amountText.toDoubleOrNull()
-                        if (amt == null || amt <= 0.0) {
-                            error = "Enter a valid positive amount."
+                        val amt = amountText.trim().toDoubleOrNull()
+                        if (amt == null || !amt.isFinite() || amt <= 0.0) {
+                            error = "Enter a valid finite positive amount."
                             return@Button
                         }
+                        isSaving = true
                         val pid = selectedProjectId
                         if (pid != null) {
                             viewModel.recordProjectPayment(pid, amt, dateEpoch, method, notes) {
