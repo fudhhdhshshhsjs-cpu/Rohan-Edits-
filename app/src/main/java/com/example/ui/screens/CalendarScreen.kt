@@ -611,11 +611,10 @@ private fun CalendarStatusOptionButton(
     onClick: () -> Unit
 ) {
     Surface(
+        onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 48.dp)
-            .clip(MaterialTheme.shapes.small)
-            .clickable(onClick = onClick)
             .testTag(tag),
         shape = MaterialTheme.shapes.small,
         color = if (selected) color.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,

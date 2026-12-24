@@ -847,7 +847,7 @@ fun ExportDataScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        items(ExportTarget.entries) { target ->
+        items(ExportTarget.entries, key = { it.name }) { target ->
             StudioCard(
                 onClick = {
                     pendingTarget = target

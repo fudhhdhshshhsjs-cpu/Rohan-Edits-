@@ -24,12 +24,22 @@ object SystemDateProvider : DateProvider {
 
 object Formatters {
     private val indianLocale = Locale("en", "IN")
+    private val DATE_FORMAT_DD_MMM_YYYY: DateTimeFormatter = DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.ENGLISH)
+    private val DATE_FORMAT_DD_MM_YYYY: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy", Locale.ENGLISH)
+    private val DATE_FORMAT_YYYY_MM_DD: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ENGLISH)
+    private val MONTH_YEAR_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH)
+    private val SHORT_MONTH_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM yy", Locale.ENGLISH)
+    private val FILE_SIZE_UNITS = arrayOf("B", "KB", "MB", "GB", "TB")
+    private val indianNumberFormat: ThreadLocal<NumberFormat> = ThreadLocal.withInitial {
+        NumberFormat.getNumberInstance(indianLocale)
+    }
 
     fun formatCurrency(amount: Double, symbol: String = "₹", includeDecimals: Boolean = false): String {
         val safeAmount = if (amount.isNaN() || amount.isInfinite()) 0.0 else amount
-        val formatter = NumberFormat.getNumberInstance(indianLocale).apply {
-            minimumFractionDigits = if (includeDecimals && safeAmount % 1.0 != 0.0) 2 else 0
-            maximumFractionDigits = if (safeAmount % 1.0 != 0.0) 2 else 0
+        val hasFraction = safeAmount % 1.0 != 0.0
+        val formatter = (indianNumberFormat.get() ?: NumberFormat.getNumberInstance(indianLocale)).apply {
+            minimumFractionDigits = if (includeDecimals && hasFraction) 2 else 0
+            maximumFractionDigits = if (hasFraction) 2 else 0
         }
         val sign = if (safeAmount < 0) "-" else ""
         val formatted = formatter.format(kotlin.math.abs(safeAmount))
@@ -54,22 +64,22 @@ object Formatters {
         date: LocalDate,
         option: DateFormatOption = DateFormatOption.DD_MMM_YYYY
     ): String {
-        val pattern = when (option) {
-            DateFormatOption.DD_MMM_YYYY -> "dd MMM yyyy"
-            DateFormatOption.DD_MM_YYYY -> "dd/MM/yyyy"
-            DateFormatOption.YYYY_MM_DD -> "yyyy-MM-dd"
+        val formatter = when (option) {
+            DateFormatOption.DD_MMM_YYYY -> DATE_FORMAT_DD_MMM_YYYY
+            DateFormatOption.DD_MM_YYYY -> DATE_FORMAT_DD_MM_YYYY
+            DateFormatOption.YYYY_MM_DD -> DATE_FORMAT_YYYY_MM_DD
         }
-        return date.format(DateTimeFormatter.ofPattern(pattern, Locale.ENGLISH))
+        return date.format(formatter)
     }
 
     fun formatMonthYear(year: Int, month: Int): String {
         val date = LocalDate.of(year, month.coerceIn(1, 12), 1)
-        return date.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH))
+        return date.format(MONTH_YEAR_FORMATTER)
     }
 
     fun formatShortMonth(year: Int, month: Int): String {
         val date = LocalDate.of(year, month.coerceIn(1, 12), 1)
-        return date.format(DateTimeFormatter.ofPattern("MMM yy", Locale.ENGLISH))
+        return date.format(SHORT_MONTH_FORMATTER)
     }
 
     fun formatTimestamp(epochMillis: Long, option: DateFormatOption = DateFormatOption.DD_MMM_YYYY): String {
@@ -133,17 +143,16 @@ object Formatters {
 
     fun formatFileSize(bytes: Long): String {
         if (bytes <= 0L) return "0 B"
-        val units = arrayOf("B", "KB", "MB", "GB", "TB")
         var value = bytes.toDouble()
         var unitIdx = 0
-        while (value >= 1024.0 && unitIdx < units.lastIndex) {
+        while (value >= 1024.0 && unitIdx < FILE_SIZE_UNITS.lastIndex) {
             value /= 1024.0
             unitIdx++
         }
         return if (unitIdx == 0) {
             "${bytes} B"
         } else {
-            String.format(Locale.ENGLISH, "%.2f %s", value, units[unitIdx])
+            String.format(Locale.ENGLISH, "%.2f %s", value, FILE_SIZE_UNITS[unitIdx])
         }
     }
 }

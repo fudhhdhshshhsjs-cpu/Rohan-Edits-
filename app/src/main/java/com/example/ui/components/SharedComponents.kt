@@ -85,6 +85,8 @@ import com.example.ui.theme.StatusRedLight
 import com.example.util.Formatters
 import java.time.Instant
 import java.time.LocalDate
+import androidx.compose.ui.semantics.Role
+import com.example.data.local.runSuspendSafe
 import java.time.ZoneOffset
 
 @Composable
@@ -95,25 +97,36 @@ fun StudioCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = MaterialTheme.shapes.medium
-    val cardModifier = if (onClick != null) {
-        modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .clickable(onClick = onClick)
+    val colors = CardDefaults.cardColors(containerColor = containerColor)
+    val border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    val elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    if (onClick != null) {
+        Card(
+            onClick = onClick,
+            modifier = modifier.fillMaxWidth(),
+            shape = shape,
+            colors = colors,
+            border = border,
+            elevation = elevation
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                content = content
+            )
+        }
     } else {
-        modifier.fillMaxWidth()
-    }
-    Card(
-        modifier = cardModifier,
-        shape = shape,
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            content = content
-        )
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            shape = shape,
+            colors = colors,
+            border = border,
+            elevation = elevation
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                content = content
+            )
+        }
     }
 }
 
@@ -644,7 +657,8 @@ fun <T> SearchableEntityPickerField(
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .clickable { showDialog = true }
+                .clip(MaterialTheme.shapes.small)
+                .clickable(role = Role.Button) { showDialog = true }
         )
     }
 
@@ -656,7 +670,7 @@ fun <T> SearchableEntityPickerField(
         LaunchedEffect(searchQuery) {
             loading = true
             delay(120)
-            results = runCatching { onSearch(searchQuery) }.getOrDefault(emptyList())
+            results = runSuspendSafe { onSearch(searchQuery) }.getOrDefault(emptyList())
             loading = false
         }
 
@@ -714,10 +728,11 @@ fun <T> SearchableEntityPickerField(
                                 .fillMaxWidth()
                                 .heightIn(max = 320.dp)
                         ) {
-                            items(results) { item ->
+                            items(results, key = { "${it.value}_${it.title}" }) { item ->
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
                                         .clickable {
                                             onItemSelected(item)
                                             showDialog = false

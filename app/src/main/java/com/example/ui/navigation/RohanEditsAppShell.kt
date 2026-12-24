@@ -1,8 +1,10 @@
 package com.example.ui.navigation
 
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -197,13 +199,36 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
         viewModel.events.collect { event ->
             when (event) {
                 is UiEvent.ShowSnackbar -> {
-                    snackbarHostState.showSnackbar(event.message)
+                    launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar(event.message)
+                    }
                 }
             }
         }
     }
 
+    fun safeNavigate(route: String) {
+        val currentEntry = navController.currentBackStackEntry
+        if (currentEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+            navController.navigate(route) {
+                launchSingleTop = true
+            }
+        }
+    }
+
+    fun safePopBackStack() {
+        val currentEntry = navController.currentBackStackEntry
+        if (currentEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED &&
+            navController.previousBackStackEntry != null
+        ) {
+            navController.popBackStack()
+        }
+    }
+
     fun navigateTopLevel(route: String) {
+        val currentRoute = navController.currentBackStackEntry?.destination?.route
+        if (currentRoute == route) return
         navController.navigate(route) {
             popUpTo(navController.graph.findStartDestination().id) {
                 saveState = true
@@ -267,7 +292,7 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                         navigationIcon = {
                             if (!isTopLevel) {
                                 IconButton(
-                                    onClick = { navController.popBackStack() },
+                                    onClick = { safePopBackStack() },
                                     modifier = Modifier.testTag("topbar_back_button")
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -277,7 +302,7 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                         actions = {
                             if (isTopLevel) {
                                 IconButton(
-                                    onClick = { navController.navigate(Routes.GLOBAL_SEARCH) },
+                                    onClick = { safeNavigate(Routes.GLOBAL_SEARCH) },
                                     modifier = Modifier.testTag("topbar_search_button")
                                 ) {
                                     Icon(Icons.Default.Search, contentDescription = "Global Search")
@@ -313,7 +338,7 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                                     color = MaterialTheme.colorScheme.onErrorContainer,
                                     modifier = Modifier.weight(1f)
                                 )
-                                TextButton(onClick = { navController.navigate(Routes.BACKUP_RESTORE) }) {
+                                TextButton(onClick = { safeNavigate(Routes.BACKUP_RESTORE) }) {
                                     Text("Recover")
                                 }
                                 TextButton(onClick = { viewModel.dismissDbHealthIssue() }) {
@@ -468,16 +493,16 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                     navController = navController,
                     startDestination = Routes.HOME,
                     modifier = Modifier.widthIn(max = 840.dp),
-                    enterTransition = { fadeIn(animationSpec = tween(120)) },
-                    exitTransition = { fadeOut(animationSpec = tween(90)) },
-                    popEnterTransition = { fadeIn(animationSpec = tween(120)) },
-                    popExitTransition = { fadeOut(animationSpec = tween(90)) }
+                    enterTransition = { fadeIn(animationSpec = tween(150, easing = FastOutSlowInEasing)) },
+                    exitTransition = { fadeOut(animationSpec = tween(110, easing = FastOutSlowInEasing)) },
+                    popEnterTransition = { fadeIn(animationSpec = tween(150, easing = FastOutSlowInEasing)) },
+                    popExitTransition = { fadeOut(animationSpec = tween(110, easing = FastOutSlowInEasing)) }
                 ) {
                     composable(Routes.HOME) {
                         HomeScreen(
                             uiState = uiState,
-                            onAddClient = { navController.navigate(Routes.clientForm()) },
-                            onAddProject = { navController.navigate(Routes.projectForm()) },
+                            onAddClient = { safeNavigate(Routes.clientForm()) },
+                            onAddProject = { safeNavigate(Routes.projectForm()) },
                             onAddIncome = {
                                 pendingBudgetDialog = "income"
                                 navigateTopLevel(Routes.BUDGET)
@@ -493,7 +518,7 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                                 navigateTopLevel(Routes.CLIENTS)
                             },
                             onOpenProject = { projectId ->
-                                navController.navigate(Routes.projectDetail(projectId))
+                                safeNavigate(Routes.projectDetail(projectId))
                             }
                         )
                     }
@@ -504,13 +529,13 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                             viewModel = viewModel,
                             showProjectsTab = showProjectsInHub,
                             onTabChange = { showProjectsInHub = it },
-                            onAddClient = { navController.navigate(Routes.clientForm()) },
+                            onAddClient = { safeNavigate(Routes.clientForm()) },
                             onOpenClient = { clientId ->
-                                navController.navigate(Routes.clientDetail(clientId))
+                                safeNavigate(Routes.clientDetail(clientId))
                             },
-                            onAddProject = { navController.navigate(Routes.projectForm()) },
+                            onAddProject = { safeNavigate(Routes.projectForm()) },
                             onOpenProject = { projectId ->
-                                navController.navigate(Routes.projectDetail(projectId))
+                                safeNavigate(Routes.projectDetail(projectId))
                             },
                             initialClientFilterId = hubClientFilterId,
                             onClearClientFilter = { hubClientFilterId = null }
@@ -533,14 +558,14 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                     composable(Routes.MORE) {
                         MoreMenuScreen(
                             uiState = uiState,
-                            onOpenAnalytics = { navController.navigate(Routes.ANALYTICS) },
-                            onOpenNotes = { navController.navigate(Routes.NOTES) },
-                            onOpenGoals = { navController.navigate(Routes.CAREER_GOALS) },
-                            onOpenEditorInfo = { navController.navigate(Routes.EDITOR_INFO) },
-                            onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                            onOpenBackupRestore = { navController.navigate(Routes.BACKUP_RESTORE) },
-                            onOpenExportData = { navController.navigate(Routes.EXPORT_DATA) },
-                            onOpenAboutApp = { navController.navigate(Routes.ABOUT_APP) }
+                            onOpenAnalytics = { safeNavigate(Routes.ANALYTICS) },
+                            onOpenNotes = { safeNavigate(Routes.NOTES) },
+                            onOpenGoals = { safeNavigate(Routes.CAREER_GOALS) },
+                            onOpenEditorInfo = { safeNavigate(Routes.EDITOR_INFO) },
+                            onOpenSettings = { safeNavigate(Routes.SETTINGS) },
+                            onOpenBackupRestore = { safeNavigate(Routes.BACKUP_RESTORE) },
+                            onOpenExportData = { safeNavigate(Routes.EXPORT_DATA) },
+                            onOpenAboutApp = { safeNavigate(Routes.ABOUT_APP) }
                         )
                     }
 
@@ -553,15 +578,15 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                             clientId = clientId,
                             uiState = uiState,
                             viewModel = viewModel,
-                            onEditClient = { id -> navController.navigate(Routes.clientForm(id)) },
-                            onAddProjectForClient = { id -> navController.navigate(Routes.projectForm(clientId = id)) },
+                            onEditClient = { id -> safeNavigate(Routes.clientForm(id)) },
+                            onAddProjectForClient = { id -> safeNavigate(Routes.projectForm(clientId = id)) },
                             onViewAllClientProjects = { id ->
                                 hubClientFilterId = id
                                 showProjectsInHub = true
                                 navigateTopLevel(Routes.CLIENTS)
                             },
-                            onOpenProject = { pid -> navController.navigate(Routes.projectDetail(pid)) },
-                            onNavigateBack = { navController.popBackStack() }
+                            onOpenProject = { pid -> safeNavigate(Routes.projectDetail(pid)) },
+                            onNavigateBack = { safePopBackStack() }
                         )
                     }
 
@@ -579,7 +604,7 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                             clientId = cid,
                             uiState = uiState,
                             viewModel = viewModel,
-                            onSaved = { navController.popBackStack() }
+                            onSaved = { safePopBackStack() }
                         )
                     }
 
@@ -592,9 +617,9 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                             projectId = projectId,
                             uiState = uiState,
                             viewModel = viewModel,
-                            onEditProject = { id -> navController.navigate(Routes.projectForm(projectId = id)) },
-                            onOpenClient = { cid -> navController.navigate(Routes.clientDetail(cid)) },
-                            onNavigateBack = { navController.popBackStack() }
+                            onEditProject = { id -> safeNavigate(Routes.projectForm(projectId = id)) },
+                            onOpenClient = { cid -> safeNavigate(Routes.clientDetail(cid)) },
+                            onNavigateBack = { safePopBackStack() }
                         )
                     }
 
@@ -618,7 +643,7 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                             preselectedClientId = cid,
                             uiState = uiState,
                             viewModel = viewModel,
-                            onSaved = { navController.popBackStack() }
+                            onSaved = { safePopBackStack() }
                         )
                     }
 
@@ -658,11 +683,11 @@ fun RohanEditsAppShell(viewModel: MainViewModel) {
                         GlobalSearchScreen(
                             uiState = uiState,
                             viewModel = viewModel,
-                            onOpenClient = { cid -> navController.navigate(Routes.clientDetail(cid)) },
-                            onOpenProject = { pid -> navController.navigate(Routes.projectDetail(pid)) },
+                            onOpenClient = { cid -> safeNavigate(Routes.clientDetail(cid)) },
+                            onOpenProject = { pid -> safeNavigate(Routes.projectDetail(pid)) },
                             onOpenBudget = { navigateTopLevel(Routes.BUDGET) },
-                            onOpenNotes = { navController.navigate(Routes.NOTES) },
-                            onOpenGoals = { navController.navigate(Routes.CAREER_GOALS) }
+                            onOpenNotes = { safeNavigate(Routes.NOTES) },
+                            onOpenGoals = { safeNavigate(Routes.CAREER_GOALS) }
                         )
                     }
                 }

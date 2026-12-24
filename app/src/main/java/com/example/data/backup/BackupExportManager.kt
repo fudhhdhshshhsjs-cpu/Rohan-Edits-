@@ -1321,7 +1321,7 @@ class BackupExportManager {
 
             ExportTarget.ANALYTICS_SUMMARY -> {
                 val profile = repository.getEditorProfileFullSafe()
-                val startDate = LocalDate.ofEpochDay(profile.officialStartDateEpochDay)
+                val startDate = Formatters.safeLocalDate(profile.officialStartDateEpochDay)
                 val metrics = repository.observeHomeMetrics(today, startDate).first()
                 val consistency = Formatters.calculateConsistencyPercent(metrics.totalEditingDays, metrics.totalMissedDays)
                 val exp = Formatters.calculateExperience(startDate, today)
@@ -1482,7 +1482,7 @@ class BackupExportManager {
                 val missedDays = pastCalendar.count { it.status == CalendarStatus.MISSED.name }
                 val consistency = Formatters.calculateConsistencyPercent(doneDays, missedDays)
                 val completedVideos = snapshot.projects.count { it.projectStatus == ProjectStatus.COMPLETED.name }
-                val startDate = LocalDate.ofEpochDay(snapshot.editorProfile.officialStartDateEpochDay)
+                val startDate = Formatters.safeLocalDate(snapshot.editorProfile.officialStartDateEpochDay)
                 val exp = Formatters.calculateExperience(startDate, today)
 
                 sb.appendLine("Metric,Value")

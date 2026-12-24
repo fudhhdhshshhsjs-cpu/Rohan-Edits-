@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +61,7 @@ fun GlobalSearchScreen(
     modifier: Modifier = Modifier
 ) {
     val searchState by viewModel.globalSearchState.collectAsStateWithLifecycle()
-    var query by remember(searchState.query) { mutableStateOf(searchState.query) }
+    var query by rememberSaveable { mutableStateOf(searchState.query) }
     val currency = uiState.settings.currencySymbol
     val dateFormat = DateFormatOption.fromName(uiState.settings.dateFormat)
 
